@@ -530,6 +530,57 @@ describe("FusionWebSocketServer subscription limits", () => {
       expect(reply.result.subscriptionCount).toBe(5); // 3 events + 2 orders (only +2 new)
       expect(reply.result.subscribed).toBe(true);
     });
+
+    it("handles duplicates across all filter types in single request", () => {
+      const server = new FusionWebSocketServer(0, [ALLOWED], 20);
+      const { socket, client } = connect(server, ALLOWED);
+      expect(client).not.toBeNull();
+
+      // Single request with duplicates in all filter types
+      socket.emit("message", JSON.stringify({
+        id: "1",
+        method: "subscribe",
+        params: {
+          events: [
+            EventType.OrderCreated,
+            EventType.OrderFilled,
+            EventType.OrderCreated,  // duplicate
+            EventType.OrderFilled,   // duplicate
+            EventType.OrderCancelled
+          ],
+          orderHashes: [
+            "0xorder1",
+            "0xorder2",
+            "0xorder1",  // duplicate
+            "0xorder3",
+            "0xorder2"   // duplicate
+          ],
+          resolvers: [
+            "0xresolver1",
+            "0xresolver2",
+            "0xresolver1",  // duplicate
+            "0xresolver3"
+          ],
+          chainIds: [
+            1,
+            11155111,
+            1,       // duplicate
+            137,
+            11155111 // duplicate
+          ]
+        }
+      }));
+
+      const reply = JSON.parse(socket.sent[0]);
+      expect(reply.result.subscribed).toBe(true);
+      // Should count only unique values:
+      // 3 unique events + 3 unique orders + 3 unique resolvers + 3 unique chains = 12
+      expect(reply.result.subscriptionCount).toBe(12);
+      expect(reply.result.events).toHaveLength(3);
+      expect(reply.result.filters.orders).toHaveLength(3);
+      expect(reply.result.filters.resolvers).toHaveLength(3);
+      expect(reply.result.filters.chains).toHaveLength(3);
+    });
   });
 
   describe("capacity release on unsubscribe", () => {
@@ -949,7 +1000,7 @@ describe("FusionWebSocketServer subscription limits", () => {
       expect(() => new FusionWebSocketServer(0, [ALLOWED], NaN))
         .toThrow(/not a valid number/);
       expect(() => new FusionWebSocketServer(0, [ALLOWED], "abc" as any))
-        .toThrow(/not a valid number/);
+        .toThrow(/not a valid integer.*non-numeric characters/);
     });
 
     it("validates environment limit as positive integer", () => {
@@ -977,6 +1028,18 @@ describe("FusionWebSocketServer subscription limits", () => {
         .toThrow(/exceeds reasonable limit/);
     });
 
+    it("rejects partially numeric environment values", () => {
+      // These should be rejected before parseInt can parse them
+      expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "123abc" }))
+        .toThrow(/not a valid integer.*non-numeric characters/);
+      expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "100.5extra" }))
+        .toThrow(/not a valid integer.*non-numeric characters/);
+      expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "50 units" }))
+        .toThrow(/not a valid integer.*non-numeric characters/);
+      expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "0x64" }))
+        .toThrow(/not a valid integer.*non-numeric characters/);
+    });
+
     it("accepts valid integer limits", () => {
       expect(() => new FusionWebSocketServer(0, [ALLOWED], 1)).not.toThrow();
       expect(() => new FusionWebSocketServer(0, [ALLOWED], 100)).not.toThrow();
@@ -985,6 +1048,16 @@ describe("FusionWebSocketServer subscription limits", () => {
       expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "1" })).toBe(1);
       expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "500" })).toBe(500);
       expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "999999" })).toBe(999999);
+    });
+
+    it("accepts string integers with whitespace", () => {
+      expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "  100  " })).toBe(100);
+      expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "\t500\n" })).toBe(500);
+    });
+
+    it("accepts string integers with explicit positive sign", () => {
+      expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "+100" })).toBe(100);
+      expect(getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "+500" })).toBe(500);
     });
   });
 });

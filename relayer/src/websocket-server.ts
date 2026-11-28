@@ -67,7 +67,22 @@ export function validateSubscriptionLimit(value: number | string | undefined, so
     throw new Error(`${source}: limit is required`);
   }
 
-  const parsed = typeof value === 'string' ? parseInt(value, 10) : value;
+  let parsed: number;
+
+  if (typeof value === 'string') {
+    // For strings, validate format before parsing to prevent partial numeric values like "123abc"
+    const trimmed = value.trim();
+    
+    // Check if the string contains only digits (and optional leading + or -)
+    // This prevents parseInt from accepting "123abc" as 123
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      throw new Error(`${source}: "${value}" is not a valid integer (contains non-numeric characters)`);
+    }
+    
+    parsed = parseInt(trimmed, 10);
+  } else {
+    parsed = value;
+  }
 
   // Check if it's a valid number
   if (isNaN(parsed)) {
