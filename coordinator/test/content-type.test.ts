@@ -246,6 +246,59 @@ describe("Coordinator write routes Content-Type enforcement", () => {
       expect(res.status).toBe(201);
       expect(res.body.id).toBe("abc123");
     });
+
+    it("includes CORS headers on 415 response when cross-origin request has invalid Content-Type", async () => {
+      const { app } = buildTestApp();
+      const res = await request(app)
+        .post("/api/orders/announce")
+        .set("Origin", "https://example.com")
+        .set("Content-Type", "text/plain")
+        .send(JSON.stringify(VALID_ANNOUNCE));
+
+      expect(res.status).toBe(415);
+      expect(res.headers["access-control-allow-origin"]).toBe("https://example.com");
+      expect(res.headers["access-control-allow-credentials"]).toBe("true");
+      expect(res.body).toEqual({
+        error: "unsupported_media_type",
+        message: "Content-Type must be application/json",
+      });
+    });
+
+    it("includes specific allowed CORS origin header on 415 response", async () => {
+      const allowedApp = createApp({
+        log,
+        corsOrigins: ["https://dapp.oversync.io"],
+        maxRequestBodyBytes: 65_536,
+        orders: {
+          announce: vi.fn(),
+          get: vi.fn(),
+          history: vi.fn(),
+          recordSrcLock: vi.fn(),
+          recordDstLock: vi.fn(),
+        } as unknown as OrderService,
+        secrets: {
+          reveal: vi.fn(),
+          get: vi.fn(),
+        } as unknown as SecretService,
+        quotes: {
+          quoteEthXlm: vi.fn(),
+        } as unknown as QuoteService,
+      });
+
+      const res = await request(allowedApp)
+        .post("/api/orders/announce")
+        .set("Origin", "https://dapp.oversync.io")
+        .set("Content-Type", "text/plain")
+        .send(JSON.stringify(VALID_ANNOUNCE));
+
+      expect(res.status).toBe(415);
+      expect(res.headers["access-control-allow-origin"]).toBe("https://dapp.oversync.io");
+      expect(res.headers["access-control-allow-credentials"]).toBe("true");
+      expect(res.body).toEqual({
+        error: "unsupported_media_type",
+        message: "Content-Type must be application/json",
+      });
+    });
   });
 
   describe("Other write routes", () => {

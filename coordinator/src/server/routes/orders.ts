@@ -1,5 +1,6 @@
 import { Router, type Request } from "express";
 import { z } from "zod";
+import { requireJsonContentType } from "../content-type.js";
 import type { OrderRow, OrderSnapshot } from "../../persistence/orders-repo.js";
 import {
   announceSchema,
@@ -119,8 +120,9 @@ function serialiseOrder(order: OrderRow | null) {
 export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions = {}): Router {
   const router = Router();
   const network = options.network ?? defaultNetwork();
+  const jsonOnly = requireJsonContentType();
 
-  router.post("/orders/announce", async (req, res, next) => {
+  router.post("/orders/announce", jsonOnly, async (req, res, next) => {
     try {
       const parsed = announceSchema.parse(req.body);
       const order = await orders.announce(parsed);
@@ -292,7 +294,7 @@ router.get("/orders/:id", async (req, res, next) => {
     timelock: z.coerce.number().int().nonnegative()
   });
 
-  router.post("/orders/:id/src-locked", async (req, res, next) => {
+  router.post("/orders/:id/src-locked", jsonOnly, async (req, res, next) => {
     try {
       const body = lockSchema.parse(req.body);
       await orders.recordSrcLock({ publicId: req.params.id, ...body });
@@ -311,7 +313,7 @@ router.get("/orders/:id", async (req, res, next) => {
     }
   });
 
-  router.post("/orders/:id/dst-locked", async (req, res, next) => {
+  router.post("/orders/:id/dst-locked", jsonOnly, async (req, res, next) => {
     try {
       const body = lockSchema.extend({ resolver: z.string().nullable().optional() }).parse(req.body);
       await orders.recordDstLock({
