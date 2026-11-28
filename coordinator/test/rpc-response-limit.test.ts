@@ -70,7 +70,7 @@ describe("createBoundedFetch", () => {
     const bounded = createBoundedFetch(
       "ethereum",
       Buffer.byteLength(BODY),
-      async () => new Response(BODY)
+      async () => new Response(BODY, { headers: { "Content-Type": "application/json" } })
     );
     const res = await bounded("https://rpc.example.com", { method: "POST" });
     expect(res.status).toBe(200);
@@ -90,7 +90,7 @@ describe("createBoundedFetch", () => {
 
   it("rejects a streamed body over the limit without leaking it", async () => {
     const body = JSON.stringify({ secret: SECRET, pad: "y".repeat(256) });
-    const bounded = createBoundedFetch("soroban", 64, async () => new Response(body));
+    const bounded = createBoundedFetch("soroban", 64, async () => new Response(body, { headers: { "Content-Type": "application/json" } }));
     const err = await bounded("https://rpc.example.com").catch((e) => e);
     const tooLarge = asTooLarge(err);
     expect(tooLarge.message).not.toContain(SECRET);

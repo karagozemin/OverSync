@@ -1,3 +1,5 @@
+import { assertJsonRpcResponseContentType } from "./rpc-response.js";
+
 /**
  * Byte ceiling for the JSON-RPC responses read by the chain listeners.
  *
@@ -150,6 +152,14 @@ export function createBoundedFetch(
       throw new RpcResponseTooLargeError(chain, limit, declared);
     }
 
+    if (response.ok) {
+      try {
+        assertJsonRpcResponseContentType(response.headers.get('content-type'));
+      } catch (error) {
+        void response.body?.cancel().catch(() => undefined);
+        throw error;
+      }
+    }
     if (!response.body) return response;
 
     const bytes = await readBodyWithLimit(response.body, limit, chain);

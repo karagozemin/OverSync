@@ -22,7 +22,7 @@ function fakeFetch(body: string) {
       method: init?.method,
       body: typeof init?.body === "string" ? init.body : undefined
     });
-    return new Response(body);
+    return new Response(body, { headers: { "Content-Type": "application/json" } });
   };
   return { fetchImpl, calls };
 }

@@ -31,7 +31,7 @@ describe("resolver rpc-response-limit", () => {
   });
 
   it("rejects an oversized response through the bounded fetch", async () => {
-    const bounded = createBoundedFetch("ethereum", 32, async () => new Response(BODY));
+    const bounded = createBoundedFetch("ethereum", 32, async () => new Response(BODY, { headers: { "Content-Type": "application/json" } }));
     await expect(bounded("https://rpc.example.com")).rejects.toBeInstanceOf(
       RpcResponseTooLargeError
     );
@@ -46,7 +46,7 @@ describe("resolver rpc-response-limit", () => {
     });
     const client = createSorobanRpcClient("https://soroban.example.com", {
       maxResponseBytes: Buffer.byteLength(body) - 1,
-      fetchImpl: async () => new Response(body)
+      fetchImpl: async () => new Response(body, { headers: { "Content-Type": "application/json" } })
     });
     await expect(client.getEvents({ filters: [] })).rejects.toBeInstanceOf(
       RpcResponseTooLargeError

@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import pinoHttp from "pino-http";
 import type { Logger } from "pino";
 import { healthRoutes } from "./routes/health.js";
+import { publicSecurityHeaders } from "./public-security-headers.js";
 import { metricsRoutes, orderMetricsRoutes } from "./routes/metrics.js";
 import { httpRequestDuration } from "../metrics.js";
 import { ordersRoutes } from "./routes/orders.js";
@@ -34,6 +35,7 @@ export interface AppDeps {
 export function createApp(deps: AppDeps): Express {
   const { maxRequestBodyBytes } = deps;
   const app = express();
+  app.use(["/health", "/readiness", "/metrics"], publicSecurityHeaders);
   // Stable, sanitised request ID echoed on every response for tracing. It must
   // run before HTTP logging so pino-http records the canonical ID.
   app.use(createRequestIdMiddleware({ log: deps.log }));
