@@ -8,6 +8,7 @@ import {
   MIN_SQLITE_BUSY_TIMEOUT_MS
 } from "./persistence/db.js";
 import { serverTimeoutsFromEnv, serverTimeoutsSchema } from "./server/timeouts.js";
+import { parseMaxResponseBytes } from "./rpc-response-limit.js";
 
 dotenvConfig({ path: resolve(process.cwd(), ".env") });
 
@@ -35,6 +36,7 @@ const configSchema = z.object({
   maxRequestBodyBytes: z.coerce.number().int().positive().default(65_536),
   /** Hard limits on how long a client may hold a connection. See server/timeouts.ts. */
   serverTimeouts: serverTimeoutsSchema,
+  maxRpcResponseBytes: z.number().int().positive(),
   // Opt-in fixture mode. We previously used `z.coerce.boolean()`, which
   // is unsafe because `Boolean("false") === true` — meaning the
   // default `"false"` literal from the env fallback would re-enable
@@ -101,6 +103,7 @@ export function loadConfig(): CoordinatorConfig {
       process.env.COORDINATOR_SQLITE_BUSY_TIMEOUT_MS ?? String(DEFAULT_SQLITE_BUSY_TIMEOUT_MS),
     maxRequestBodyBytes: process.env.COORDINATOR_MAX_BODY_BYTES ?? "65536",
     serverTimeouts: serverTimeoutsFromEnv(),
+    maxRpcResponseBytes: parseMaxResponseBytes(process.env.RPC_MAX_RESPONSE_BYTES),
     // Pass through as-is so the enum schema's default("false") fires
     // when the env var is unset; previously this branch substituted
     // "false" and z.coerce.boolean() turned it into true.
