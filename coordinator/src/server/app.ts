@@ -9,7 +9,12 @@ import { publicResponseRedaction } from "./public-response-redaction.js";
 import { secretsRoutes } from "./routes/secrets.js";
 import { quotesRoutes } from "./routes/quotes.js";
 import { createCorsMiddleware, createStrictCorsMiddleware } from "./cors.js";
-import { createReadinessRateLimiter } from "./readiness-rate-limit.js";
+import { readTrustedProxyPolicy } from "./client-ip.js";
+import {
+  STORAGE_UNAVAILABLE_CODE,
+  STORAGE_UNAVAILABLE_MESSAGE
+} from "../persistence/db.js";
+import { createRequestIdMiddleware } from "./request-id.js";
 import type { OrderService } from "../services/order-service.js";
 import type { SecretService } from "../services/secret-service.js";
 import type { QuoteService } from "../services/quote-service.js";
@@ -29,6 +34,9 @@ export interface AppDeps {
 export function createApp(deps: AppDeps): Express {
   const { maxRequestBodyBytes } = deps;
   const app = express();
+  // Stable, sanitised request ID echoed on every response for tracing. It must
+  // run before HTTP logging so pino-http records the canonical ID.
+  app.use(createRequestIdMiddleware({ log: deps.log }));
   app.use(pinoHttp({ logger: deps.log }));
   app.use(express.json({ limit: maxRequestBodyBytes }));
   app.use(createCorsMiddleware(deps.corsOrigins));
@@ -46,7 +54,11 @@ export function createApp(deps: AppDeps): Express {
 
   const readinessLimit = Number(process.env.COORDINATOR_READINESS_RATE_LIMIT ?? 30);
   const readinessWindowMs = Number(process.env.COORDINATOR_READINESS_RATE_WINDOW_MS ?? 60_000);
-  app.use(healthRoutes({ limit: readinessLimit, windowMs: readinessWindowMs }));
+  app.use(healthRoutes({
+    limit: readinessLimit,
+    windowMs: readinessWindowMs,
+    trustedProxy: readTrustedProxyPolicy(),
+  }));
   app.use(metricsRoutes());
   app.use("/api", ordersRoutes(deps.orders, { network: deps.network }));
   app.use("/api", secretsRoutes(deps.secrets));
@@ -87,6 +99,13 @@ export function createApp(deps: AppDeps): Express {
       _next: express.NextFunction
     ) => {
       deps.log.error({ err }, "unhandled error");
+      if ((err as Error & { code?: string }).code === STORAGE_UNAVAILABLE_CODE) {
+        res.status(503).json({
+          error: STORAGE_UNAVAILABLE_CODE,
+          message: STORAGE_UNAVAILABLE_MESSAGE
+        });
+        return;
+      }
       res.status(500).json({ error: "internal_error", message: err.message });
     }
   );
