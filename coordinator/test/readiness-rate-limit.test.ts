@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import request from "supertest";
 import express from "express";
 import { healthRoutes } from "../src/server/routes/health.js";
+import { readTrustedProxyPolicy } from "../src/server/client-ip.js";
 import { createReadinessRateLimiter } from "../src/server/readiness-rate-limit.js";
 
 function mountLimiter(options: Parameters<typeof createReadinessRateLimiter>[0] = {}) {
@@ -12,6 +13,23 @@ function mountLimiter(options: Parameters<typeof createReadinessRateLimiter>[0] 
 }
 
 describe("createReadinessRateLimiter", () => {
+  it("keeps spoofed forwarding headers in the same bucket by default", async () => {
+    const app = mountLimiter({ limit: 1 });
+    expect((await request(app).get("/").set("X-Forwarded-For", "192.0.2.15")).status).toBe(200);
+    expect((await request(app).get("/").set("X-Forwarded-For", "192.0.2.16")).status).toBe(429);
+  });
+
+  it("uses the forwarding chain when the actual socket peer is trusted", async () => {
+    const app = mountLimiter({
+      limit: 1,
+      trustedProxy: readTrustedProxyPolicy({ COORDINATOR_TRUSTED_PROXY_IPS: "127.0.0.1,::1" }),
+    });
+    expect((await request(app).get("/").set("X-Forwarded-For", "192.0.2.15")).status).toBe(200);
+    expect((await request(app).get("/").set("X-Forwarded-For", "192.0.2.16")).status).toBe(200);
+    expect((await request(app).get("/").set("X-Forwarded-For", "192.0.2.9, 192.0.2.15")).status)
+      .toBe(429);
+  });
+
   describe("success path (under limit)", () => {
     it("returns 200, calls next, and sets rate-limit headers without Retry-After", async () => {
       const app = mountLimiter({ limit: 5, windowMs: 60_000 });

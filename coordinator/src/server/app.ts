@@ -9,7 +9,7 @@ import { publicResponseRedaction } from "./public-response-redaction.js";
 import { secretsRoutes } from "./routes/secrets.js";
 import { quotesRoutes } from "./routes/quotes.js";
 import { createCorsMiddleware, createStrictCorsMiddleware } from "./cors.js";
-import { createReadinessRateLimiter } from "./readiness-rate-limit.js";
+import { readTrustedProxyPolicy } from "./client-ip.js";
 import {
   STORAGE_UNAVAILABLE_CODE,
   STORAGE_UNAVAILABLE_MESSAGE
@@ -54,7 +54,11 @@ export function createApp(deps: AppDeps): Express {
 
   const readinessLimit = Number(process.env.COORDINATOR_READINESS_RATE_LIMIT ?? 30);
   const readinessWindowMs = Number(process.env.COORDINATOR_READINESS_RATE_WINDOW_MS ?? 60_000);
-  app.use(healthRoutes({ limit: readinessLimit, windowMs: readinessWindowMs }));
+  app.use(healthRoutes({
+    limit: readinessLimit,
+    windowMs: readinessWindowMs,
+    trustedProxy: readTrustedProxyPolicy(),
+  }));
   app.use(metricsRoutes());
   app.use("/api", ordersRoutes(deps.orders, { network: deps.network }));
   app.use("/api", secretsRoutes(deps.secrets));
