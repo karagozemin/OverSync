@@ -7,6 +7,7 @@ import {
   MAX_SQLITE_BUSY_TIMEOUT_MS,
   MIN_SQLITE_BUSY_TIMEOUT_MS
 } from "./persistence/db.js";
+import { serverTimeoutsFromEnv, serverTimeoutsSchema } from "./server/timeouts.js";
 
 dotenvConfig({ path: resolve(process.cwd(), ".env") });
 
@@ -26,14 +27,14 @@ const configSchema = z.object({
    * Bounded SQLite lock wait in milliseconds. 0 fails immediately; the upper
    * bound prevents indefinite-looking stalls on lock contention.
    */
-  sqliteBusyTimeoutMs: z.coerce
-    .number()
-    .int()
-    .min(MIN_SQLITE_BUSY_TIMEOUT_MS)
-    .max(MAX_SQLITE_BUSY_TIMEOUT_MS)
-    .default(DEFAULT_SQLITE_BUSY_TIMEOUT_MS),
+  sqliteBusyTimeoutMs: z
+    .string()
+    .regex(/^\d+$/, "Expected an integer number of milliseconds")
+    .pipe(z.coerce.number().int().min(MIN_SQLITE_BUSY_TIMEOUT_MS).max(MAX_SQLITE_BUSY_TIMEOUT_MS)),
   /** Maximum allowed JSON request body size in bytes. Default: 64 KiB. */
   maxRequestBodyBytes: z.coerce.number().int().positive().default(65_536),
+  /** Hard limits on how long a client may hold a connection. See server/timeouts.ts. */
+  serverTimeouts: serverTimeoutsSchema,
   // Opt-in fixture mode. We previously used `z.coerce.boolean()`, which
   // is unsafe because `Boolean("false") === true` — meaning the
   // default `"false"` literal from the env fallback would re-enable
@@ -99,6 +100,7 @@ export function loadConfig(): CoordinatorConfig {
     sqliteBusyTimeoutMs:
       process.env.COORDINATOR_SQLITE_BUSY_TIMEOUT_MS ?? String(DEFAULT_SQLITE_BUSY_TIMEOUT_MS),
     maxRequestBodyBytes: process.env.COORDINATOR_MAX_BODY_BYTES ?? "65536",
+    serverTimeouts: serverTimeoutsFromEnv(),
     // Pass through as-is so the enum schema's default("false") fires
     // when the env var is unset; previously this branch substituted
     // "false" and z.coerce.boolean() turned it into true.

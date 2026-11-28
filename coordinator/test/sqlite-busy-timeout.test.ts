@@ -64,7 +64,7 @@ describe("SQLite busy timeout configuration (#504)", () => {
     expect(loadConfig().sqliteBusyTimeoutMs).toBe(MAX_SQLITE_BUSY_TIMEOUT_MS);
   });
 
-  it.each(["-1", String(MAX_SQLITE_BUSY_TIMEOUT_MS + 1), "not-a-number", "1.5"])(
+  it.each(["-1", String(MAX_SQLITE_BUSY_TIMEOUT_MS + 1), "not-a-number", "1.5", "", " ", "0x10", "1e3"])(
     "rejects the out-of-range override %s at startup",
     (value) => {
       process.env.COORDINATOR_SQLITE_BUSY_TIMEOUT_MS = value;
@@ -138,4 +138,3 @@ describe("SQLite lock contention (#504)", () => {
     }
   });
 });
-
