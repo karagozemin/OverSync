@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { z } from "zod";
+import { requireJsonContentType } from "../content-type.js";
 import type { SecretService } from "../../services/secret-service.js";
 import { isTransitionRejection } from "../../services/order-service.js";
 import type { RequestHandler } from "express";
@@ -24,7 +25,7 @@ export function secretsRoutes(secrets: SecretService, options: SecretsRoutesOpti
   if (options.cors) gates.push(options.cors);
   if (options.rateLimit) gates.push(options.rateLimit);
 
-  router.post("/secrets/reveal", ...gates, async (req, res, next) => {
+  router.post("/secrets/reveal", requireJsonContentType(), ...gates, async (req, res, next) => {
     try {
       const body = revealSchema.parse(req.body);
       await secrets.reveal(body.publicId, body.preimage, body.txHash);
