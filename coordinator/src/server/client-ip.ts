@@ -1,145 +1,72 @@
 import type { IncomingHttpHeaders } from "node:http";
-import type { Socket } from "node:net";
+import { isIP } from "node:net";
 
-export interface ClientIpRequest {
-  headers: IncomingHttpHeaders;
-  socket?: Pick<Socket, "remoteAddress">;
+type ForwardingHeader = "x-forwarded-for" | "forwarded";
+
+export interface TrustedProxyPolicy {
+  readonly peers: ReadonlySet<string>;
+  readonly header: ForwardingHeader;
 }
 
-/**
- * Parse COORDINATOR_TRUSTED_PROXY.
- *
- * - unset / false / 0 / no / off → 0 hops (ignore forwarding headers)
- * - true / yes / on → 1 hop
- * - positive integer N → trust N hops from the right of the chain
- */
-export function parseTrustedProxySetting(raw: string | undefined | null): number {
-  if (raw === undefined || raw === null) return 0;
-  const value = String(raw).trim().toLowerCase();
-  if (!value || value === "false" || value === "0" || value === "no" || value === "off") {
-    return 0;
-  }
-  if (value === "true" || value === "yes" || value === "on") {
-    return 1;
-  }
-  const hops = Number(value);
-  if (Number.isInteger(hops) && hops > 0) {
-    return hops;
-  }
-  return 0;
-}
-
-/**
- * Canonicalize an address so equivalent forms share one rate-limit bucket.
- * Strips quotes, brackets, trailing ports, and IPv4-mapped IPv6 prefixes.
- */
-export function normalizeIp(raw: string): string {
+export function normalizeIp(raw: string): string | undefined {
   let value = raw.trim();
-  if (!value) return "unknown";
+  if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
+  const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value);
+  const withPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(value);
+  value = bracketed?.[1] ?? withPort?.[1] ?? value;
 
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    value = value.slice(1, -1).trim();
-  }
+  const family = isIP(value);
+  if (family === 4) return value;
+  if (family !== 6 || value.includes("%")) return undefined;
 
-  if (value.startsWith("[")) {
-    const end = value.indexOf("]");
-    if (end !== -1) {
-      value = value.slice(1, end);
-    }
-  } else {
-    // IPv4host:port — avoid slicing IPv6 which also contains colons.
-    const firstColon = value.indexOf(":");
-    const lastColon = value.lastIndexOf(":");
-    if (firstColon !== -1 && firstColon === lastColon && value.includes(".")) {
-      value = value.slice(0, firstColon);
-    }
-  }
-
-  const lower = value.toLowerCase();
-  if (lower.startsWith("::ffff:")) {
-    value = value.slice("::ffff:".length);
-  }
-
-  value = value.trim().toLowerCase();
-  return value || "unknown";
+  // The URL parser canonicalizes IPv6 compression as well as hexadecimal case.
+  const normalized = new URL(`http://[${value}]`).hostname.slice(1, -1);
+  const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(normalized);
+  if (!mapped) return normalized;
+  const high = Number.parseInt(mapped[1], 16);
+  const low = Number.parseInt(mapped[2], 16);
+  return [high >> 8, high & 255, low >> 8, low & 255].join(".");
 }
 
-function readHeader(headers: IncomingHttpHeaders, name: string): string | undefined {
-  const raw = headers[name];
-  if (Array.isArray(raw)) {
-    return raw.find((entry) => entry.trim().length > 0);
+export function readTrustedProxyPolicy(env: NodeJS.ProcessEnv = process.env): TrustedProxyPolicy {
+  const header = env.COORDINATOR_TRUSTED_PROXY_HEADER?.trim().toLowerCase() || "x-forwarded-for";
+  if (header !== "x-forwarded-for" && header !== "forwarded") {
+    throw new Error("COORDINATOR_TRUSTED_PROXY_HEADER must be x-forwarded-for or forwarded");
   }
-  if (typeof raw === "string" && raw.trim()) {
-    return raw;
+  const peers = new Set<string>();
+  for (const entry of (env.COORDINATOR_TRUSTED_PROXY_IPS ?? "").split(",")) {
+    if (!entry.trim()) continue;
+    const ip = normalizeIp(entry);
+    if (!ip) throw new Error("Invalid IP in COORDINATOR_TRUSTED_PROXY_IPS");
+    peers.add(ip);
   }
-  return undefined;
+  return { peers, header };
 }
 
-function parseXForwardedFor(value: string): string[] {
-  return value
-    .split(",")
-    .map((part) => part.trim())
-    .filter(Boolean);
+function forwardedAddress(entry: string): string | undefined {
+  const fields = entry.split(";").filter((field) => /^\s*for\s*=/i.test(field));
+  if (fields.length !== 1) return undefined;
+  return fields[0].slice(fields[0].indexOf("=") + 1);
 }
 
-/**
- * Extract `for=` addresses from an RFC 7239 Forwarded header.
- * Example: `for=192.0.2.60;proto=http, for="[2001:db8::1]:4711"`
- */
-function parseForwardedFor(value: string): string[] {
-  const addresses: string[] = [];
-  for (const segment of value.split(",")) {
-    for (const param of segment.split(";")) {
-      const trimmed = param.trim();
-      const match = /^for\s*=\s*(.+)$/i.exec(trimmed);
-      if (!match) continue;
-      let candidate = match[1]!.trim();
-      if (
-        (candidate.startsWith('"') && candidate.endsWith('"')) ||
-        (candidate.startsWith("'") && candidate.endsWith("'"))
-      ) {
-        candidate = candidate.slice(1, -1);
-      }
-      if (candidate) addresses.push(candidate);
-    }
-  }
-  return addresses;
-}
-
-/**
- * Resolve the client IP used for rate limiting.
- *
- * By default Forwarded / X-Forwarded-For are ignored so public callers cannot
- * pick their own bucket. When `trustedProxyHops` is positive, the address
- * `hops` entries from the right of the forwarding chain is used (Reflex /
- * Express-style hop counting). Falls back to the socket peer when the chain
- * is shorter than the configured hop count.
- */
 export function resolveClientIp(
-  req: ClientIpRequest,
-  options: { trustedProxyHops?: number } = {}
+  req: { headers: IncomingHttpHeaders; socket: { remoteAddress?: string } },
+  policy?: TrustedProxyPolicy,
 ): string {
-  const hops = Math.max(0, Math.floor(options.trustedProxyHops ?? 0));
-  const peer = normalizeIp(req.socket?.remoteAddress ?? "unknown");
+  const peer = normalizeIp(req.socket.remoteAddress ?? "");
+  if (!peer || !policy?.peers.has(peer)) return peer ?? "unknown";
 
-  if (hops === 0) {
-    return peer;
+  const value = req.headers[policy.header];
+  if (typeof value !== "string") return peer;
+  const chain = value.split(",");
+  if (chain.length > 32) return peer;
+
+  let selected = peer;
+  for (let i = chain.length - 1; i >= 0 && policy.peers.has(selected); i--) {
+    const observed = policy.header === "forwarded" ? forwardedAddress(chain[i]) : chain[i];
+    const address = observed === undefined ? undefined : normalizeIp(observed);
+    if (!address) break;
+    selected = address;
   }
-
-  const xff = readHeader(req.headers, "x-forwarded-for");
-  const forwarded = readHeader(req.headers, "forwarded");
-  const chain = xff
-    ? parseXForwardedFor(xff)
-    : forwarded
-      ? parseForwardedFor(forwarded)
-      : [];
-
-  if (chain.length >= hops) {
-    return normalizeIp(chain[chain.length - hops]!);
-  }
-
-  return peer;
+  return selected;
 }
