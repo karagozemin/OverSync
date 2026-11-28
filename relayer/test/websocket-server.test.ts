@@ -581,6 +581,82 @@ describe("FusionWebSocketServer subscription limits", () => {
       expect(reply.result.filters.resolvers).toHaveLength(3);
       expect(reply.result.filters.chains).toHaveLength(3);
     });
+
+    it("accepts duplicate-bearing request that fits exactly at limit after deduplication", () => {
+      const server = new FusionWebSocketServer(0, [ALLOWED], 10);
+      const { socket, client } = connect(server, ALLOWED);
+      expect(client).not.toBeNull();
+
+      // Request with 20 total items (many duplicates) but only 10 unique
+      // Should succeed because after deduplication, exactly 10 items remain
+      socket.emit("message", JSON.stringify({
+        id: "1",
+        method: "subscribe",
+        params: {
+          events: [
+            EventType.OrderCreated,
+            EventType.OrderCreated,  // duplicate
+            EventType.OrderFilled,
+            EventType.OrderFilled,   // duplicate
+            EventType.OrderCancelled,
+            EventType.OrderCancelled // duplicate
+          ],
+          orderHashes: [
+            "0xa", "0xa", "0xa",  // 3 duplicates -> 1 unique
+            "0xb", "0xb",          // 2 duplicates -> 1 unique
+            "0xc", "0xc"           // 2 duplicates -> 1 unique
+          ],
+          resolvers: [
+            "0x1", "0x1", "0x1",  // 3 duplicates -> 1 unique
+            "0x2", "0x2"          // 2 duplicates -> 1 unique
+          ],
+          chainIds: [
+            1, 1, 1,              // 3 duplicates -> 1 unique
+            137, 137              // 2 duplicates -> 1 unique
+          ]
+        }
+      }));
+
+      const reply = JSON.parse(socket.sent[0]);
+      expect(reply.result.subscribed).toBe(true);
+      // 3 unique events + 3 unique orders + 2 unique resolvers + 2 unique chains = 10 (exactly at limit)
+      expect(reply.result.subscriptionCount).toBe(10);
+      expect(reply.result.limit).toBe(10);
+      expect(reply.error).toBeUndefined();
+    });
+
+    it("rejects duplicate-bearing request that exceeds limit after deduplication", () => {
+      const server = new FusionWebSocketServer(0, [ALLOWED], 10);
+      const { socket, client } = connect(server, ALLOWED);
+      expect(client).not.toBeNull();
+
+      // Request with many items, but 11 unique after deduplication
+      socket.emit("message", JSON.stringify({
+        id: "1",
+        method: "subscribe",
+        params: {
+          events: [
+            EventType.OrderCreated, EventType.OrderCreated,
+            EventType.OrderFilled, EventType.OrderFilled,
+            EventType.OrderCancelled, EventType.OrderCancelled
+          ], // 3 unique
+          orderHashes: [
+            "0xa", "0xa", "0xb", "0xb", "0xc", "0xc", 
+            "0xd", "0xd", "0xe"  // 5 unique
+          ],
+          chainIds: [
+            1, 1, 137, 137, 11155111  // 3 unique
+          ]
+        }
+      }));
+
+      const reply = JSON.parse(socket.sent[0]);
+      expect(reply.error).toBeDefined();
+      expect(reply.error.code).toBe(-32000);
+      expect(reply.error.message).toBe("Subscription limit exceeded");
+      expect(reply.error.data.requested).toBe(11); // 3 + 5 + 3 unique items
+      expect(reply.error.data.limit).toBe(10);
+    });
   });
 
   describe("capacity release on unsubscribe", () => {

@@ -568,18 +568,19 @@ export class FusionWebSocketServer extends EventEmitter {
   private handleSubscribe(client: WebSocketClient, id?: string, params?: any): void {
     const { events, orderHashes, resolvers, chainIds } = params || {};
 
-    // Calculate how many new subscriptions would be added
+    // Deduplicate within the request and filter out already-subscribed items
+    // This ensures duplicates within a single request are counted only once
     const newEvents = events && Array.isArray(events) 
-      ? events.filter(e => Object.values(EventType).includes(e) && !client.subscriptions.has(e))
+      ? Array.from(new Set(events)).filter(e => Object.values(EventType).includes(e) && !client.subscriptions.has(e))
       : [];
     const newOrderHashes = orderHashes && Array.isArray(orderHashes)
-      ? orderHashes.filter(h => !client.orderFilters.has(h))
+      ? Array.from(new Set(orderHashes)).filter(h => !client.orderFilters.has(h))
       : [];
     const newResolvers = resolvers && Array.isArray(resolvers)
-      ? resolvers.filter(r => !client.resolverFilters.has(r))
+      ? Array.from(new Set(resolvers)).filter(r => !client.resolverFilters.has(r))
       : [];
     const newChainIds = chainIds && Array.isArray(chainIds)
-      ? chainIds.filter(c => !client.chainFilters.has(c))
+      ? Array.from(new Set(chainIds)).filter(c => !client.chainFilters.has(c))
       : [];
 
     const currentCount = this.getSubscriptionCount(client);
