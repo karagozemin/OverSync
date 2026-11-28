@@ -41,6 +41,11 @@ export const DEFAULT_ALLOWED_ORIGINS =
 /** WebSocket close code for a policy violation (RFC 6455 §7.4.1). */
 export const WS_POLICY_VIOLATION = 1008;
 
+export const WS_HEARTBEAT_TIMEOUT_CODE = 4001;
+export const WS_PING_INTERVAL_MS = 30_000;
+export const WS_IDLE_TIMEOUT_MS = 60_000;
+export const WS_CLOSE_GRACE_MS = 5_000;
+
 /**
  * Maximum number of event subscriptions allowed per WebSocket connection.
  * 
@@ -338,7 +343,7 @@ export class FusionWebSocketServer extends EventEmitter {
   private eventHistory: EventRecord[] = [];
   private readonly MAX_HISTORY_SIZE = 1000;
   private pingInterval: NodeJS.Timeout | null = null;
-  private readonly PING_INTERVAL = 30000; // 30 seconds
+  private readonly closeTimers = new Map<WebSocket, NodeJS.Timeout>();
   private isRunning = false;
   private readonly allowedOrigins: string[];
   private readonly maxSubscriptionsPerConnection: number;
@@ -398,8 +403,10 @@ export class FusionWebSocketServer extends EventEmitter {
       }
     };
     this.clients.set(client.id, client);
+    this.startPingInterval();
 
     socket.on('message', (raw: unknown) => {
+      if (!this.clients.has(client.id)) return;
       let message: WebSocketMessage;
       try {
         message = JSON.parse(String(raw));
@@ -414,11 +421,13 @@ export class FusionWebSocketServer extends EventEmitter {
       client.lastPing = Date.now();
     });
     socket.on('close', () => {
-      const subscriptionCount = this.getSubscriptionCount(client);
-      this.clients.delete(client.id);
-      if (subscriptionCount > 0) {
-        console.log(`🔌 Client ${client.id} disconnected: released ${subscriptionCount} subscription(s)`);
-      }
+      this.clearCloseTimer(socket);
+      this.detachClient(client);
+    });
+    socket.on('error', () => {
+      this.clearCloseTimer(socket);
+      this.detachClient(client);
+      if (socket.readyState !== 3) socket.terminate();
     });
 
     return client;
@@ -432,7 +441,6 @@ export class FusionWebSocketServer extends EventEmitter {
       try {
         this.httpServer.listen(this.port, () => {
           console.log(`🌐 WebSocket server started on port ${this.port}`);
-          this.startPingInterval();
           resolve();
         });
       } catch (error) {
@@ -446,15 +454,12 @@ export class FusionWebSocketServer extends EventEmitter {
    */
   stop(): Promise<void> {
     return new Promise((resolve) => {
-      if (this.pingInterval) {
-        clearInterval(this.pingInterval);
-        this.pingInterval = null;
+      this.stopPingInterval();
+      for (const socket of this.closeTimers.keys()) {
+        this.clearCloseTimer(socket);
+        socket.terminate();
       }
-
-      // Close all client connections
-      this.clients.forEach(client => {
-        client.socket.close();
-      });
+      this.clients.forEach(client => client.socket.terminate());
       this.clients.clear();
 
       this.httpServer.close(() => {
@@ -827,19 +832,61 @@ export class FusionWebSocketServer extends EventEmitter {
    * Start ping interval to keep connections alive
    */
   private startPingInterval(): void {
+    if (this.pingInterval) return;
     this.pingInterval = setInterval(() => {
       this.clients.forEach(client => {
-        if (!client.isAlive) {
-          console.log(`💀 Terminating inactive client: ${client.id}`);
-          client.socket.terminate();
-          this.clients.delete(client.id);
+        if (Date.now() - client.lastPing >= WS_IDLE_TIMEOUT_MS) {
+          this.closeIdleClient(client);
           return;
         }
-
-        client.isAlive = false;
-        client.socket.ping();
+        try {
+          client.socket.ping();
+        } catch {
+          this.detachClient(client);
+          client.socket.terminate();
+        }
       });
-    }, this.PING_INTERVAL);
+    }, WS_PING_INTERVAL_MS);
+    this.pingInterval.unref();
+  }
+
+  private stopPingInterval(): void {
+    if (this.pingInterval) clearInterval(this.pingInterval);
+    this.pingInterval = null;
+  }
+
+  private detachClient(client: WebSocketClient): void {
+    if (!this.clients.delete(client.id)) return;
+    const count = this.getSubscriptionCount(client);
+    if (count > 0) {
+      console.log(`🔌 Client ${client.id} disconnected: released ${count} subscription(s)`);
+    }
+    if (this.clients.size === 0) this.stopPingInterval();
+  }
+
+  private clearCloseTimer(socket: WebSocket): void {
+    const timer = this.closeTimers.get(socket);
+    if (timer) clearTimeout(timer);
+    this.closeTimers.delete(socket);
+  }
+
+  private closeIdleClient(client: WebSocketClient): void {
+    this.detachClient(client);
+    const { socket } = client;
+    const timer = setTimeout(() => {
+      this.clearCloseTimer(socket);
+      if (socket.readyState !== 3) socket.terminate();
+    }, WS_CLOSE_GRACE_MS);
+    this.closeTimers.set(socket, timer);
+    timer.unref();
+
+    try {
+      socket.close(WS_HEARTBEAT_TIMEOUT_CODE, 'heartbeat timeout');
+      if (socket.readyState === 3) this.clearCloseTimer(socket);
+    } catch {
+      this.clearCloseTimer(socket);
+      socket.terminate();
+    }
   }
 
   // Public getters for monitoring

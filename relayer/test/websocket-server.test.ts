@@ -3,6 +3,10 @@ import {
   FusionWebSocketServer,
   EventType,
   WS_POLICY_VIOLATION,
+  WS_HEARTBEAT_TIMEOUT_CODE,
+  WS_PING_INTERVAL_MS,
+  WS_IDLE_TIMEOUT_MS,
+  WS_CLOSE_GRACE_MS,
   allowedOriginsFromEnv,
   isSocketOriginAllowed,
   redactOutbound,
@@ -44,6 +48,52 @@ function subscribe(socket: FakeSocket) {
 
 const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 afterEach(() => logSpy.mockClear());
+
+describe("FusionWebSocketServer heartbeat", () => {
+  it("pings connected peers and gives a stalled peer a bounded close handshake", () => {
+    vi.useFakeTimers();
+    try {
+      const server = new FusionWebSocketServer(0, [ALLOWED]);
+      const { socket } = connect(server, ALLOWED);
+      const ping = vi.spyOn(socket, "ping");
+      const close = vi.spyOn(socket, "close").mockImplementation(() => {});
+      const terminate = vi.spyOn(socket, "terminate");
+
+      vi.advanceTimersByTime(WS_PING_INTERVAL_MS);
+      expect(ping).toHaveBeenCalledOnce();
+      expect(close).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(WS_IDLE_TIMEOUT_MS - WS_PING_INTERVAL_MS);
+      expect(close).toHaveBeenCalledWith(WS_HEARTBEAT_TIMEOUT_CODE, "heartbeat timeout");
+      expect(server.getClientCount()).toBe(0);
+      expect(terminate).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(WS_CLOSE_GRACE_MS);
+      expect(terminate).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("extends the idle window on pong and cancels timers on disconnect", () => {
+    vi.useFakeTimers();
+    try {
+      const server = new FusionWebSocketServer(0, [ALLOWED]);
+      const { socket } = connect(server, ALLOWED);
+      vi.advanceTimersByTime(WS_PING_INTERVAL_MS);
+      socket.emit("pong");
+      vi.advanceTimersByTime(WS_PING_INTERVAL_MS);
+      expect(server.getClientCount()).toBe(1);
+      expect(socket.closed).toBeNull();
+      socket.emit("close");
+      expect(server.getClientCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("FusionWebSocketServer origin policy", () => {
   it("lets an allowed origin receive an order status", () => {
