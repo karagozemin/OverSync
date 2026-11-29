@@ -139,8 +139,25 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       // Keyed by order id, so a row that shifted between pages shows up once.
       // Earlier pages stay on the list: a page is added, never swapped in.
       const local = loadFromStorage();
+      // A cached row created before the coordinator assigned the final id is the
+      // same order when an on-chain hash matches. Drop only the cached copy so
+      // the authoritative coordinator row (with its final id) is the one kept;
+      // earlier pages fetched from the coordinator stay in the list.
+      const remoteHashes = new Set(
+        remote
+          .flatMap((tx) => [tx.txHash, tx.ethTxHash, tx.stellarTxHash])
+          .filter((hash): hash is string => typeof hash === 'string' && hash.length > 0)
+      );
+      const isRemoteDuplicate = (tx: Transaction) =>
+        [tx.txHash, tx.ethTxHash, tx.stellarTxHash].some(
+          (hash) => typeof hash === 'string' && remoteHashes.has(hash)
+        );
+      const dedupedLocal = local.filter((tx) => !isRemoteDuplicate(tx));
       const base = seedFromCache
-        ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
+        ? mergeHistoryPage<Transaction>(
+            transactionsRef.current.filter((tx) => !isRemoteDuplicate(tx)),
+            dedupedLocal
+          )
         : transactionsRef.current;
       const merged = mergeHistoryPage<Transaction>(base, remote).sort(
         (a, b) => b.timestamp - a.timestamp
