@@ -11,7 +11,6 @@ import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
 import {
   buildHistoryQuery,
   historyErrorFromResponse,
-  mergeHistoryPage,
   readHistoryPage,
 } from '../lib/orderHistoryCursor';
 import type { Address } from 'viem';
@@ -20,6 +19,7 @@ import {
   isRealHash,
   isRealTransaction,
   mapCoordinatorOrderToTransaction,
+  mergeTransactions,
   type Transaction,
 } from '../lib/orderRecovery';
 
@@ -134,17 +134,16 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       const page = readHistoryPage(body);
       const remote: Transaction[] = page.orders
         .map(mapCoordinatorOrderToTransaction)
+        .map((transaction) => ({ ...transaction, coordinatorOrderId: transaction.id }))
         .filter(isRealTransaction);
 
-      // Keyed by order id, so a row that shifted between pages shows up once.
+      // Merge repeated orders and reconcile local entries by their on-chain identifiers.
       // Earlier pages stay on the list: a page is added, never swapped in.
       const local = loadFromStorage();
       const base = seedFromCache
-        ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
+        ? mergeTransactions(transactionsRef.current, local)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote).sort(
-        (a, b) => b.timestamp - a.timestamp
-      );
+      const merged = mergeTransactions(base, remote);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
       } catch (err) {
