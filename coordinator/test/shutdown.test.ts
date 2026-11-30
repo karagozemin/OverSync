@@ -2,7 +2,9 @@
  * Coordinator shutdown lifecycle test with fake resources — issue #505.
  */
 import { EventEmitter } from "node:events";
+import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
+import { PostgresDatabase } from "../src/persistence/db.js";
 import {
   createShutdown,
   installShutdownHandlers,
@@ -131,6 +133,119 @@ describe("coordinator shutdown", () => {
     const { shutdown, closeDatabase, exit } = setup({ server });
     await expect(shutdown("SIGTERM")).resolves.toBe("failed");
     expect(closeDatabase).toHaveBeenCalledOnce();
+    expect(exit).toHaveBeenCalledWith(1);
+  });
+});
+
+describe("shutdown deadline covers the whole sequence", () => {
+  it("does not wait past the deadline for a database that never closes", async () => {
+    vi.useFakeTimers();
+    try {
+      const closeDatabase = vi.fn(() => new Promise<void>(() => {}));
+      const { shutdown, exit, log } = setup({ closeDatabase, deadlineMs: 1_000 });
+      const done = shutdown("SIGTERM");
+
+      await vi.advanceTimersByTimeAsync(999);
+      expect(exit).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+
+      await expect(done).resolves.toBe("deadline");
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(closeDatabase).toHaveBeenCalledOnce();
+      expect(log.warn).toHaveBeenCalledWith({ deadlineMs: 1_000 }, "database did not close before the deadline");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("finishes within the deadline when both HTTP and the database hang", async () => {
+    vi.useFakeTimers();
+    try {
+      const closeDatabase = vi.fn(() => new Promise<void>(() => {}));
+      const { shutdown, exit, server } = setup({
+        closeDatabase,
+        serverClosesAfterMs: null,
+        deadlineMs: 1_000
+      });
+      const done = shutdown("SIGTERM");
+
+      // 20% of the deadline is reserved for the database.
+      await vi.advanceTimersByTimeAsync(800);
+      expect(server.closeAllConnections).toHaveBeenCalledOnce();
+      expect(closeDatabase).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(200);
+
+      await expect(done).resolves.toBe("deadline");
+      expect(exit).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("closes the database once when HTTP drains after the deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const { shutdown, closeDatabase, exit, events } = setup({
+        serverClosesAfterMs: 5_000,
+        deadlineMs: 1_000
+      });
+      const done = shutdown("SIGTERM");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expect(done).resolves.toBe("deadline");
+
+      // The late drain must not close the database a second time.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(events).toContain("server.closed");
+      expect(closeDatabase).toHaveBeenCalledOnce();
+      expect(exit).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still stops accepting HTTP before closing the database when a listener hangs", async () => {
+    const hung = { stop: vi.fn(() => new Promise<void>(() => {})) };
+    const { shutdown, events, server } = setup({ listeners: [hung], deadlineMs: 50 });
+    await expect(shutdown("SIGTERM")).resolves.toBe("deadline");
+
+    expect(server.close).toHaveBeenCalledOnce();
+    expect(events.indexOf("server.close")).toBeLessThan(events.indexOf("database.close"));
+  });
+});
+
+describe("Postgres shutdown", () => {
+  const fakePool = () => ({ end: vi.fn().mockResolvedValue(undefined) });
+
+  it("ends the connection pool after HTTP has drained", async () => {
+    const pool = fakePool();
+    const db = new PostgresDatabase(pool as unknown as Pool);
+    const { shutdown, events, exit } = setup({
+      closeDatabase: () => {
+        events.push("pool.end");
+        return db.close();
+      }
+    });
+
+    await expect(shutdown("SIGTERM")).resolves.toBe("clean");
+    expect(pool.end).toHaveBeenCalledOnce();
+    expect(events.indexOf("server.closed")).toBeLessThan(events.indexOf("pool.end"));
+    expect(exit).toHaveBeenCalledWith(0);
+  });
+
+  it("ends the pool only once however often close is called", async () => {
+    const pool = fakePool();
+    const db = new PostgresDatabase(pool as unknown as Pool);
+    await Promise.all([db.close(), db.close()]);
+    await db.close();
+    expect(pool.end).toHaveBeenCalledOnce();
+  });
+
+  it("exits 1 when ending the pool fails", async () => {
+    const pool = { end: vi.fn().mockRejectedValue(new Error("terminated")) };
+    const db = new PostgresDatabase(pool as unknown as Pool);
+    const { shutdown, exit } = setup({ closeDatabase: () => db.close() });
+
+    await expect(shutdown("SIGTERM")).resolves.toBe("failed");
     expect(exit).toHaveBeenCalledWith(1);
   });
 });

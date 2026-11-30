@@ -146,6 +146,7 @@ export function setSqliteDatabasePermissions(filename: string): void {
  */
 export class PostgresDatabase {
   private pool: Pool;
+  private closing: Promise<void> | null = null;
 
   constructor(pool: Pool) {
     this.pool = pool;
@@ -166,6 +167,15 @@ export class PostgresDatabase {
 
   getPool(): Pool {
     return this.pool;
+  }
+
+  /**
+   * End the connection pool: waits for checked-out clients to be released.
+   * Safe to call more than once (pg rejects a second `pool.end()`).
+   */
+  close(): Promise<void> {
+    this.closing ??= this.pool.end();
+    return this.closing;
   }
 }
 

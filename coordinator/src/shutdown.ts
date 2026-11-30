@@ -5,9 +5,11 @@
  *   1. stops the chain listeners, so no new order transitions are started,
  *   2. stops accepting HTTP connections and waits for in-flight requests,
  *   3. only then closes persistence resources.
- * The whole sequence is bounded by a deadline. When it is exceeded the remaining
- * connections are cut, the database is still closed, and the process exits with
- * a failure code instead of hanging a deploy restart.
+ * `deadlineMs` bounds the whole sequence, including the database close. Part of
+ * it is reserved for that close: if steps 1 and 2 have not finished by then, the
+ * remaining connections are cut and the database is closed in the time left.
+ * Past the deadline the process exits with a failure code instead of hanging a
+ * deploy restart. The database close is started exactly once.
  */
 
 export interface ShutdownLogger {
@@ -38,12 +40,46 @@ export interface ShutdownResources {
 
 export type ShutdownOutcome = "clean" | "failed" | "deadline";
 
+/** Share of the deadline kept back for closing the database, capped. */
+const DATABASE_RESERVE_SHARE = 0.2;
+const MAX_DATABASE_RESERVE_MS = 2_000;
+
+const TIMED_OUT = Symbol("timed-out");
+
+/** Resolve with `work`, or with `TIMED_OUT` once `ms` have passed. */
+async function within<T>(work: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<typeof TIMED_OUT>((resolve) => {
+    // Deliberately ref'd: the deadline must fire even if nothing else keeps
+    // the event loop alive. It is cleared as soon as `work` settles.
+    timer = setTimeout(() => resolve(TIMED_OUT), Math.max(0, ms));
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Build the shutdown routine. It runs at most once: later calls (a second
  * signal, or the same signal delivered twice) resolve to the first outcome.
  */
 export function createShutdown(res: ShutdownResources): (signal: string) => Promise<ShutdownOutcome> {
   let running: Promise<ShutdownOutcome> | null = null;
+  let serverClosing: Promise<boolean> | null = null;
+
+  /** Refuse new HTTP requests; resolves once in-flight ones have finished. */
+  const closeServer = (): Promise<boolean> => {
+    serverClosing ??= new Promise<boolean>((resolve) => {
+      res.server.close((err) => {
+        if (err) res.log.error({ err }, "closing the HTTP server failed");
+        resolve(!err);
+      });
+      res.server.closeIdleConnections?.();
+    });
+    return serverClosing;
+  };
 
   const closeDatabase = async (): Promise<boolean> => {
     try {
@@ -57,7 +93,6 @@ export function createShutdown(res: ShutdownResources): (signal: string) => Prom
 
   const drain = async (): Promise<boolean> => {
     let ok = true;
-
     for (const listener of res.listeners) {
       try {
         await listener.stop();
@@ -66,45 +101,41 @@ export function createShutdown(res: ShutdownResources): (signal: string) => Prom
         res.log.error({ err }, "stopping a listener failed");
       }
     }
-
-    // New HTTP requests are refused from here on; in-flight ones finish.
-    await new Promise<void>((resolve) => {
-      res.server.close((err) => {
-        if (err) {
-          ok = false;
-          res.log.error({ err }, "closing the HTTP server failed");
-        }
-        resolve();
-      });
-      res.server.closeIdleConnections?.();
-    });
-
-    return (await closeDatabase()) && ok;
+    return (await closeServer()) && ok;
   };
 
   const run = async (signal: string): Promise<ShutdownOutcome> => {
     res.log.info({ signal, deadlineMs: res.deadlineMs }, "shutting down");
 
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<"deadline">((resolve) => {
-      timer = setTimeout(() => resolve("deadline"), res.deadlineMs);
-      timer.unref?.();
-    });
+    const deadlineAt = Date.now() + res.deadlineMs;
+    const reserveMs = Math.min(
+      Math.ceil(res.deadlineMs * DATABASE_RESERVE_SHARE),
+      MAX_DATABASE_RESERVE_MS
+    );
 
-    const result = await Promise.race([drain(), deadline]);
-    if (timer) clearTimeout(timer);
-
-    if (result === "deadline") {
+    const drained = await within(drain(), res.deadlineMs - reserveMs);
+    if (drained === TIMED_OUT) {
       res.log.warn({ deadlineMs: res.deadlineMs }, "shutdown deadline exceeded, closing connections");
+      // A hung listener may have kept us from getting this far.
+      void closeServer();
       res.server.closeAllConnections?.();
-      await closeDatabase();
+    }
+
+    // The only place the database is closed, so it happens once.
+    const closed = await within(closeDatabase(), deadlineAt - Date.now());
+    if (closed === TIMED_OUT) {
+      res.log.warn({ deadlineMs: res.deadlineMs }, "database did not close before the deadline");
+    }
+
+    if (drained === TIMED_OUT || closed === TIMED_OUT) {
       res.exit(1);
       return "deadline";
     }
 
-    res.log.info({ clean: result }, "shutdown complete");
-    res.exit(result ? 0 : 1);
-    return result ? "clean" : "failed";
+    const clean = drained && closed;
+    res.log.info({ clean }, "shutdown complete");
+    res.exit(clean ? 0 : 1);
+    return clean ? "clean" : "failed";
   };
 
   return (signal: string) => {

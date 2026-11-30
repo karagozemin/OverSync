@@ -63,12 +63,8 @@ async function main(): Promise<void> {
     // let in-flight ones finish, and only then close the database (#505).
     listeners: [ethListener, sorobanListener],
     server,
-    closeDatabase: () => {
-      // Close database if it has a close method (SQLite)
-      if ("close" in db) {
-        (db as { close(): void }).close();
-      }
-    },
+    // SQLite closes synchronously; Postgres ends its connection pool.
+    closeDatabase: () => db.close(),
     deadlineMs: cfg.shutdownTimeoutMs,
     exit: (code) => process.exit(code)
   });
