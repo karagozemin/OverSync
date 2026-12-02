@@ -136,8 +136,10 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         .map(mapCoordinatorOrderToTransaction)
         .filter(isRealTransaction);
 
-      // Keyed by order id, so a row that shifted between pages shows up once.
-      // Earlier pages stay on the list: a page is added, never swapped in.
+      // Keyed by order id, so a row that shifted between pages — or a locally
+      // created pending swap (written with the coordinator's order id) — shows
+      // up exactly once. Earlier pages stay on the list: a page is added,
+      // never swapped in.
       const local = loadFromStorage();
       const base = seedFromCache
         ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
