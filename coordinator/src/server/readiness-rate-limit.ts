@@ -1,4 +1,5 @@
 import type { NextFunction, Request, RequestHandler, Response } from "express";
+import { resolveClientIp, type TrustedProxyPolicy } from "./client-ip.js";
 
 export interface ReadinessRateLimitOptions {
   /** Maximum requests per client in the window. */
@@ -11,6 +12,7 @@ export interface ReadinessRateLimitOptions {
   message?: string;
   /** Optional custom error code for rejections. */
   errorCode?: string;
+  trustedProxy?: TrustedProxyPolicy;
 }
 
 /**
@@ -29,7 +31,7 @@ export function createReadinessRateLimiter(options: ReadinessRateLimitOptions = 
   const buckets = new Map<string, { startedAt: number; count: number }>();
 
   return (req: Request, res: Response, next: NextFunction) => {
-    const key = req.ip || req.socket.remoteAddress || "unknown";
+    const key = resolveClientIp(req, options.trustedProxy);
     const timestamp = now();
     const current = buckets.get(key);
     const bucket = !current || timestamp - current.startedAt >= windowMs
