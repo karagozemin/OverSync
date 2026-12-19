@@ -1908,7 +1908,7 @@ async function initializeRelayer() {
               amount: xlmAmount,
             },
             relaySubmissionTracker,
-            () => server.submitTransaction(transaction)
+            () => stageStellarTransaction({ server, transaction, network: dynamicNetwork })
           );
           payoutResult = submission.result;
           payoutTxHash = submission.txHash ?? payoutResult?.hash;
