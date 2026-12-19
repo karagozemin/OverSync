@@ -10,6 +10,7 @@ import {
   RelayRefusalError,
   type RelayAction,
   type RelaySubmissionTracker,
+  type RelayStager,
 } from './relay-submission-tracker.js';
 
 /**
@@ -98,13 +99,13 @@ export class QuoterService {
     this.initializeTokenPrices();
   }
 
-  /** Re-read the accepted coordinator quote inside the tracked attempt. */
+  /** Validate the coordinator quote before staging a hash-first submission. */
   async submitIfCoordinatorQuoteMatches<R>(
     quote: QuoteResponse | undefined,
     coordinatorQuoteId: string | undefined,
     action: RelayAction,
     tracker: RelaySubmissionTracker,
-    executor: () => Promise<R>
+    stager: RelayStager<R>
   ) {
     return tracker.submit(action, async () => {
       if (!quote || !coordinatorQuoteId) {
@@ -168,7 +169,7 @@ export class QuoterService {
         throw new RelayRefusalError('COORDINATOR_QUOTE_MISMATCH');
       }
 
-      return executor();
+      return stager();
     });
   }
 

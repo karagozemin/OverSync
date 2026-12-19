@@ -17,10 +17,11 @@ const quote = (validUntil: number): QuoteResponse => ({
 } as QuoteResponse);
 
 const action: RelayAction = {
-  kind: 'eth->xlm',
+  side: 'eth_to_xlm',
+  action: 'claim',
   orderId: 'order-1',
   chain: 'stellar',
-  amount: '1000',
+  network: 'testnet',
 };
 
 function coordinatorResponse(overrides: Record<string, unknown> = {}): Response {
@@ -48,7 +49,11 @@ describe('QuoterService coordinator quote gate', () => {
     vi.stubGlobal('fetch', fetchStub);
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn().mockResolvedValue({ hash: 'tx-1' });
+    const broadcast = vi.fn(async () => {
+      expect(tracker.getRecord(action)?.txHash).toBe('tx-1');
+      return { hash: 'tx-1' };
+    });
+    const executor = vi.fn().mockResolvedValue({ txHash: 'tx-1', broadcast });
 
     const first = await service.submitIfCoordinatorQuoteMatches(
       quote(expiresAt), 'coord-quote-1', action, tracker, executor
@@ -61,6 +66,7 @@ describe('QuoterService coordinator quote gate', () => {
     expect(second.duplicate).toBe(true);
     expect(fetchStub).toHaveBeenCalledTimes(1);
     expect(executor).toHaveBeenCalledTimes(1);
+    expect(broadcast).toHaveBeenCalledTimes(1);
   });
 
   it('records an amount mismatch and never submits it', async () => {
