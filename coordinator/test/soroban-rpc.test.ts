@@ -95,7 +95,9 @@ describe("createSorobanRpcClient", () => {
     );
     const client = createSorobanRpcClient(RPC_URL, { fetchImpl });
 
-    await expect(client.getLatestLedger()).rejects.toThrow(/-32600.*invalid request/);
+    await expect(client.getLatestLedger()).rejects.toThrow(
+      "Soroban RPC getLatestLedger failed (-32600)",
+    );
   });
 
   it("refuses a plain-http endpoint unless explicitly allowed", () => {

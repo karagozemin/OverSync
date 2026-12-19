@@ -25,5 +25,5 @@ Source, revision, and version must come from an `ARG` declared earlier in the fi
 docker build \
   --build-arg OCI_REVISION="$(git rev-parse HEAD)" \
   --build-arg OCI_VERSION="$(git describe --tags --always)" \
-  -f resolver/Dockerfile resolver
+  -f resolver/Dockerfile .
 ```
