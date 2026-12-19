@@ -5,7 +5,7 @@ RUN corepack enable
 
 # Install the resolver with its in-repository SDK dependency from the workspace
 # root. The resolver manifest uses workspace:* and cannot be installed alone.
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/sdk/package.json packages/sdk/package.json
 COPY packages/sdk/tsconfig.json packages/sdk/tsconfig.json
 COPY resolver/package.json resolver/package.json
@@ -21,7 +21,7 @@ FROM node:22-alpine AS production-dependencies
 
 WORKDIR /app
 RUN corepack enable
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc ./
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY packages/sdk/package.json packages/sdk/package.json
 COPY resolver/package.json resolver/package.json
 RUN pnpm install --frozen-lockfile --prod --filter @oversync/resolver...

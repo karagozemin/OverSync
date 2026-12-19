@@ -32,6 +32,10 @@ const FILE_EXTS = new Set(['.ts', '.js', '.mjs', '.tsx']);
 const ALLOWLIST = {
   'npm_package_version': 'npm runtime-injected, not user-configurable',
   'GIT_COMMIT': 'CI-injected at build time',
+  'RELEASE_TAG': 'Release scripts only; explicit tag override',
+  'GITHUB_REF_NAME': 'GitHub Actions-injected release ref',
+  'RELEASE_DRY_RUN_BUILD': 'Release dry-run script only; enables local image builds',
+  'GITHUB_REPOSITORY_OWNER': 'GitHub Actions-injected image namespace for release scripts',
   'COMMIT_SHA': 'CI-injected at build time',
   'SOURCE_VERSION': 'Heroku/CI-injected at build time',
   'DEV': 'Vite built-in, not user-configurable',
