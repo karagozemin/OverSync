@@ -1,6 +1,11 @@
 import React from 'react';
 import { useDeploymentContext } from '../context/DeploymentContext';
-import { NetworkConfig } from '../config/networks';
+
+const NETWORK_NAMES: Record<string, string> = {
+  '1': 'Ethereum Mainnet',
+  '11155111': 'Sepolia Testnet',
+  '31337': 'Hardhat Local',
+};
 
 interface DiligenceSnapshotProps {
   selfCheckRecord: {
@@ -57,14 +62,14 @@ export const DiligenceSnapshot: React.FC<DiligenceSnapshotProps> = ({ selfCheckR
     );
   }
 
-  const networkConfig = NetworkConfig[deploymentRecord.networkId];
+  const networkName = NETWORK_NAMES[deploymentRecord.networkId] || deploymentRecord.networkId;
 
   return (
     <div className="dil-snapshot" data-testid="dil-snapshot-visible">
       <h3>Diligence Snapshot</h3>
       <div className="dil-snapshot__field">
         <span className="dil-snapshot__label">Network:</span>
-        <span className="dil-snapshot__value">{networkConfig?.name || deploymentRecord.networkId}</span>
+        <span className="dil-snapshot__value">{networkName}</span>
       </div>
       <div className="dil-snapshot__field">
         <span className="dil-snapshot__label">Registry:</span>
