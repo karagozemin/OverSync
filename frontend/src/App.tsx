@@ -11,6 +11,7 @@ import { useNetworkMode } from './lib/useNetworkMode'
 import { pingBackendWake } from './lib/wakeBackend'
 import { isMainnetEnabled } from './config/networks'
 import EvidenceExportAction from './components/EvidenceExportAction'
+import EvidenceCompareAction from './components/EvidenceCompareAction'
 import NetworkMismatchBanner from './components/NetworkMismatchBanner'
 import MainnetVersionBanner from './components/MainnetVersionBanner'
 import DeploymentSelfCheck from './components/DeploymentSelfCheck'
@@ -526,6 +527,7 @@ function App() {
           </div>
 
           <EvidenceExportAction />
+          <EvidenceCompareAction />
         </section>
 
         <section className="w-full lg:w-[640px] lg:max-w-none lg:justify-self-start">
