@@ -33,3 +33,23 @@ The command will output the PASS/FAIL/SKIPPED status for each check:
 * **PASS**: Check passed successfully.
 * **FAIL**: Check failed; prints actionable next steps (e.g. `Configure REGISTRY_ADDRESS`).
 * **SKIPPED**: Check was skipped due to missing configuration.
+
+## Comparing Readiness Reports
+
+To see which checks regressed between two operator runs (even when both runs report the same overall `ready` flag), save each report and compare them offline:
+
+```bash
+pnpm start readiness --json > before.json
+# ...change configuration...
+pnpm start readiness --json > after.json
+
+pnpm start readiness-compare before.json after.json
+pnpm start readiness-compare before.json after.json --json --fail-on-regression
+```
+
+`readiness-compare` makes no RPC calls and reads no environment variables. It validates both files (shape, check IDs, statuses, and that both reports are for the same `network`), matches checks by `id`, and ranks statuses `fail < warn < ok`:
+
+* **Regressions / improvements**: a check whose status got worse / better.
+* **Added / missing**: a check ID present only in the second / first report.
+
+Output contains only check IDs, statuses, the network and counts; labels, details, addresses and URLs from the files are never printed. Exit codes: `0` compared (also when regressions exist, unless `--fail-on-regression` is set), `1` regression found with `--fail-on-regression`, `2` invalid input. `readiness` without `--json` behaves exactly as before.
