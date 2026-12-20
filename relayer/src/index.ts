@@ -183,12 +183,12 @@ import ClientSubscriptionManager from './client-subscriptions.js';
 
 
 // Phase 5: Recovery System imports
-import RecoveryService, {
+import OrderRecoveryService, {
   RecoveryConfig,
   RecoveryType,
   RecoveryStatus,
   type RecoverySubmitter,
-} from './recovery-service.js';
+} from './order-recovery-service.js';
 
 // Stellar SDK will be imported dynamically when needed
 
@@ -573,7 +573,7 @@ export const relaySubmissionTracker = new RelaySubmissionTracker({
  * Build a submitter for the recovery service.
  *
  * The recovery service's on-chain execution is still a dry run
- * (`recovery-service.ts` logs and resolves), so there is no transaction to
+ * (`order-recovery-service.ts` logs and resolves), so there is no transaction to
  * stage and no hash to record — writing a synthetic hash would occupy the
  * order's single-flight slot with a value no node will ever know about and
  * would block the real refund for that order.
@@ -3395,7 +3395,7 @@ const recoveryConfig: RecoveryConfig = {
 // Initialize recovery service. Every on-chain step it wants to take is routed
 // through the shared submission tracker, so a recovery can never race a claim
 // or a watchdog refund for the same order.
-const recoveryService = new RecoveryService(ordersService, eventManager, recoveryConfig, createRecoverySubmitter());
+const recoveryService = new OrderRecoveryService(ordersService, eventManager, recoveryConfig, createRecoverySubmitter());
 
 // Connect recovery service to event system
 recoveryService.on('recoveryCompleted', (event) => {

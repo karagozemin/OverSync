@@ -172,6 +172,13 @@ export interface RelayConfirmation {
  */
 export type RelayConfirmer = (ref: RelayConfirmationRef) => Promise<RelayConfirmation>;
 
+/** Identity captured before an external recovery RPC read. */
+export type RelayRecoveryRef = Pick<RelayConfirmationRef, 'key' | 'txHash' | 'chain' | 'network'>;
+export type RelayRecoveryObservation =
+  | { state: 'succeeded'; result?: unknown }
+  | { state: 'expired' };
+
+
 export interface SubmissionRecord<R = unknown> {
   key: string;
   /** Single-flight lock scope: `<orderId>|<side>`. */
@@ -787,8 +794,12 @@ export class RelaySubmissionTracker {
         this.cfg.timeoutMs,
         `Relay ${record.key} timed out after ${this.cfg.timeoutMs}ms (tx ${record.txHash})`
       );
+      if (this.hasSucceeded(record)) return this.recoveredOutcome(record);
       return this.settleSuccess(record, result, { duplicate: false, reconciled: false });
     } catch (err) {
+      // A recovery RPC can confirm this same hash while broadcast is pending.
+      // Its terminal success must survive a late transport failure.
+      if (this.hasSucceeded(record)) return this.recoveredOutcome(record);
       // Ambiguous outcome: the transaction may or may not be on-chain. Do not
       // broadcast again — attach the retry to the stored hash.
       record.lastError = errorMessage(err);
@@ -815,6 +826,7 @@ export class RelaySubmissionTracker {
     record: SubmissionRecord<R>,
     outcome: { duplicate: boolean }
   ): Promise<RelayOutcome<R>> {
+    if (this.hasSucceeded(record)) return this.recoveredOutcome(record);
     if (!this.cfg.confirm) {
       // Without a confirmer we cannot prove the transaction is safe to replace.
       // Stay `pending` so the order lock is held and nothing else broadcasts.
@@ -843,6 +855,7 @@ export class RelaySubmissionTracker {
           // A flaky RPC is not evidence either way — keep polling.
           confirmation = { state: 'pending', error: errorMessage(err) };
         }
+        if (this.hasSucceeded(record)) return this.recoveredOutcome(record);
         lastState = confirmation.state;
 
         if (confirmation.state === 'succeeded') {
@@ -893,6 +906,17 @@ export class RelaySubmissionTracker {
     }
   }
 
+  private hasSucceeded(record: SubmissionRecord): boolean {
+    return record.status === 'succeeded';
+  }
+
+  private recoveredOutcome<R>(record: SubmissionRecord<R>): RelayOutcome<R> {
+    return {
+      status: 'already_handled', result: record.result as R, record,
+      duplicate: true, txHash: record.txHash, network: record.network, reconciled: true,
+    };
+  }
+
   private settleSuccess<R>(
     record: SubmissionRecord<R>,
     result: R,
@@ -902,6 +926,7 @@ export class RelaySubmissionTracker {
     record.result = result;
     record.completedAt = this.cfg.now();
     delete record.lastError;
+    delete record.terminalReason;
     this.persist();
     this.emit('success', record);
     this.cfg.logger?.log?.(
@@ -1102,6 +1127,28 @@ export class RelaySubmissionTracker {
       restored: this.restoredCount,
       storeErrors: this.storeErrors,
     };
+  }
+
+  /**
+   * Apply a trusted recovery RPC observation to the exact stored transaction.
+   * This never stages or broadcasts, and a stale hash/network cannot alter a
+   * replacement. Expiration releases only an idle transaction: an active
+   * broadcast or confirmation poll retains its order lock until it finishes.
+   */
+  observeRecovery(
+    ref: RelayRecoveryRef,
+    observation: RelayRecoveryObservation
+  ): 'confirmed' | 'released' | 'unchanged' {
+    const record = this.records.get(ref.key);
+    if (!record || !record.txHash || record.txHash !== ref.txHash ||
+        record.action.chain !== ref.chain || record.network !== ref.network) return 'unchanged';
+    if (record.status === 'succeeded') return 'confirmed';
+    if (observation.state === 'succeeded') {
+      this.settleSuccess(record, observation.result ?? record.result, { duplicate: true, reconciled: true });
+      return 'confirmed';
+    }
+    if (this.inflight.has(ref.key) || this.reconciling.has(ref.key)) return 'unchanged';
+    return this.forget(ref.key, { force: true }) ? 'released' : 'unchanged';
   }
 
   /** Snapshot of all tracked records, newest first. */

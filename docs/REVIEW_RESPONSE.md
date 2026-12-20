@@ -101,7 +101,7 @@ measurements; nothing in the new docs is unsupported by code.
 ## 6. *"Three test transactions failed without refunds being available"*
 
 **Response.** The v1 refund path was mocked
-(`relayer/src/recovery-service.ts:364-371` simply logged "refund triggered"
+(`relayer/src/order-recovery-service.ts` simply logged "refund triggered"
 and returned a fake hash). v2 makes refunds **permissionless and direct**:
 
 - On Ethereum: any address can call
@@ -133,7 +133,7 @@ nothing stopped two of them from running at once:
 | Path | Could broadcast | Went through a shared door |
 |---|---|---|
 | `relayer/src/index.ts` request handlers | ETH release, XLM payout, inline refund, manual refund | only the XLM payout, and only against a fingerprint that included the amount |
-| `relayer/src/recovery-service.ts` | simulated refunds (no-ops) | no |
+| `relayer/src/order-recovery-service.ts` | simulated refunds (no-ops) | no |
 | `relayer/src/refund-watchdog.ts` | XLM refund | no |
 
 The concrete double-payment path was: the ETH release
@@ -186,9 +186,11 @@ throwing spy to prove it is never called):
 - `relayer/test/refund-watchdog.test.ts` — the watchdog refunds through the
   tracker, skips an order with a live claim, and produces exactly one
   refund when two doors race.
-- `relayer/test/recovery-service.test.ts` — recovery submissions take the
-  same order lock, and a deferred recovery stays *pending* (not failed)
-  while the order is busy.
+- `relayer/test/recovery-service.test.ts` — persisted-hash recovery preserves
+  the order lock, ignores stale hash/network observations, persists confirmed
+  outcomes across restart, and releases expired restored rows only when no
+  broadcast or reconciliation is active. A late transport error cannot undo
+  an observed confirmation.
 - `relayer/test/relay-submission-store.test.ts` — atomic write, corrupt-file
   tolerance, and pruning that can never drop a non-terminal record.
 
@@ -350,3 +352,8 @@ cd soroban && cargo test --release         # 10 tests
 
 All 43 tests are expected to pass on a clean checkout of the
 `v2-rebuild` branch.
+
+The event-driven order orchestration is in `relayer/src/order-recovery-service.ts`;
+its default transaction submitter remains a dry run. The separate
+`relayer/src/recovery-service.ts` reconciles persisted submission hashes through
+an injected status provider and never manufactures a successful broadcast.

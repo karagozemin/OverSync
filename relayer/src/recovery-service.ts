@@ -1,38 +1,15 @@
 /**
  * @fileoverview Recovery Service — tracker-aware relay recovery.
  *
- * ## Why this exists
- * The original recovery service kept its own in-memory Map of "recovery
- * requests" that was completely separate from `RelaySubmissionTracker`.
- * After a restart the tracker still had rows for submissions that were
- * in-flight or had timed out, but the recovery service didn't know about
- * them.  It would therefore create a brand-new submission for the same
- * logical action, broadcasting a second claim or refund transaction.
+ * This service reconciles persisted transaction rows. The event-driven order
+ * orchestrator lives in order-recovery-service.ts; both retain the shared
+ * tracker gate, and recovery never invents a staged transaction.
  *
- * ## What changed
- * Recovery is now a *reader* of the tracker, not a second submitter:
- *
- * 1. **Startup bootstrap** — `start()` loads every `in_flight` or
- *    `failed` row from the tracker and polls each one via the RPC
- *    before deciding whether new work is needed.
- *
- * 2. **Confirmed hash short-circuit** — if the RPC reports the
- *    transaction as confirmed the record is patched to `succeeded`
- *    (via a no-op re-submit that returns `already_handled`) and no
- *    second broadcast is made.
- *
- * 3. **Expired hash replacement** — if the RPC reports the transaction
- *    as expired/dropped *and* the record is not already succeeded or
- *    in-flight, the record is forgotten so the next `submit()` call
- *    gets a clean slate.  The replacement is performed exactly once
- *    because `forget()` only removes the old key; the new submission
- *    immediately re-registers under the same key.
- *
- * 4. **Network guard** — the tracker records the `chain` field of every
- *    action.  Before starting, `RecoveryService` compares the chains
- *    present in the tracker against the configured `expectedChains` set
- *    and throws a `NetworkMismatchError` if any row belongs to an
- *    unexpected chain.
+ * Pending and failed hashes are queried on their recorded network. Confirmed
+ * observations settle that exact row without forgetting it or broadcasting.
+ * Expired observations release only an idle row, never an active broadcast or
+ * confirmer; unknown responses keep the order locked. Every poll checks the
+ * configured chain allowlist before any RPC call.
  *
  * ## RPC abstraction
  * All on-chain queries are performed through the `TxStatusProvider`
@@ -52,7 +29,7 @@ import {
 
 /** What the RPC layer reports for a previously-broadcast transaction. */
 export type TxStatus =
-  | { kind: 'confirmed' }   // on-chain and finalised
+  | { kind: 'confirmed'; result?: unknown }   // on-chain and finalised
   | { kind: 'pending' }     // still in the mempool / not yet finalised
   | { kind: 'expired' }     // dropped / nonce superseded / never landed
   | { kind: 'unknown' };    // no information — treat conservatively
@@ -65,10 +42,10 @@ export interface TxStatusProvider {
   /**
    * Return the current status of a previously-submitted transaction.
    *
-   * @param txHash   The hash that was broadcast, stored in `record.result`.
+   * @param txHash   The hash that was broadcast, stored in `record.txHash`.
    * @param chain    The target chain, e.g. `'ethereum'` or `'stellar'`.
    */
-  getTxStatus(txHash: string, chain: string): Promise<TxStatus>;
+  getTxStatus(txHash: string, chain: string, network?: string): Promise<TxStatus>;
 }
 
 /** Thrown by `RecoveryService.start()` when the tracker holds rows for a
@@ -134,6 +111,7 @@ export class RecoveryService {
 
   private pollingHandle: ReturnType<typeof setInterval> | null = null;
   private started = false;
+  private starting: Promise<void> | null = null;
 
   constructor(
     tracker: RelaySubmissionTracker,
@@ -165,8 +143,16 @@ export class RecoveryService {
    */
   async start(): Promise<void> {
     if (this.started) return;
-    this.started = true;
+    if (this.starting) return this.starting;
+    this.starting = this.bootstrap();
+    try {
+      await this.starting;
+    } finally {
+      this.starting = null;
+    }
+  }
 
+  private async bootstrap(): Promise<void> {
     this.log('recovery-service: starting bootstrap …');
 
     // Step 1 — network guard
@@ -174,6 +160,7 @@ export class RecoveryService {
 
     // Step 2 — poll all pending rows before accepting new work
     await this.recoverPendingRows();
+    this.started = true;
 
     // Step 3 — start background loop
     if (this.cfg.pollingIntervalMs > 0) {
@@ -200,11 +187,11 @@ export class RecoveryService {
   }
 
   /**
-   * Examine every `in_flight` and `failed` tracker row and, for each one,
+   * Examine every `pending`, `in_flight` and `failed` tracker row and, for each one,
    * query the RPC to decide what should happen next:
    *
-   * - **confirmed** → patch the record to `succeeded` via a no-op
-   *   re-submit so the duplicate gate prevents any second broadcast.
+   * - **confirmed** → record the RPC observation against the exact stored
+   *   hash, retaining the duplicate gate without staging another submission.
    * - **expired/dropped** → `forget()` the record so the caller can
    *   re-submit under the same key without hitting the terminal-failure
    *   guard.  The replacement happens exactly once.
@@ -214,6 +201,7 @@ export class RecoveryService {
    * Returns a structured report for observability/testing.
    */
   async recoverPendingRows(): Promise<RecoveryReport> {
+    this.assertNetworkMatch();
     const report: RecoveryReport = {
       alreadyConfirmed: [],
       replaced: [],
@@ -224,7 +212,7 @@ export class RecoveryService {
 
     const rows = this.tracker
       .list()
-      .filter((r) => r.status === 'in_flight' || r.status === 'failed');
+      .filter((r) => r.status === 'in_flight' || r.status === 'pending' || r.status === 'failed');
 
     if (rows.length === 0) return report;
 
@@ -282,7 +270,7 @@ export class RecoveryService {
 
   /**
    * Process a single tracker row:
-   *  - Extract the tx hash from `record.result` (stored as `{ hash: string }` or a bare string).
+   *  - Read the hash persisted before broadcast (`record.txHash`).
    *  - Query the RPC.
    *  - Act on the result.
    */
@@ -290,10 +278,10 @@ export class RecoveryService {
     record: SubmissionRecord,
     report: RecoveryReport
   ): Promise<void> {
-    const txHash = extractTxHash(record.result);
+    const txHash = record.txHash;
 
     // If there is no tx hash yet (e.g. the record was created but the
-    // executor never ran a single attempt), treat as unknown.
+    // stager never persisted a transaction), treat as unknown.
     if (!txHash) {
       report.unknown.push(record.key);
       this.log(
@@ -302,44 +290,24 @@ export class RecoveryService {
       return;
     }
 
-    const status = await this.provider.getTxStatus(txHash, record.action.chain);
+    // Capture identity before the RPC await; the record may be replaced while
+    // the node is answering. Only this hash on this network may be reconciled.
+    const ref = { key: record.key, txHash, chain: record.action.chain, network: record.network };
+    const status = await this.provider.getTxStatus(txHash, ref.chain, ref.network);
 
     switch (status.kind) {
       case 'confirmed': {
-        // The tx landed on-chain.  We patch the record to succeeded by
-        // calling submit() with a no-op executor that immediately resolves
-        // with the existing result.  Because the record is `in_flight` or
-        // `failed`, we first forget it so the tracker accepts the new call.
-        //
-        // Special case: if it is already `succeeded` somehow, do nothing.
-        if (record.status === 'succeeded') {
-          report.alreadyConfirmed.push(record.key);
-          return;
-        }
-        this.log(
-          `recovery-service: row ${record.key} confirmed on-chain — patching to succeeded`
-        );
-        // Forget the old record so submit() can create a fresh one.
-        this.tracker.forget(record.key);
-        // Re-submit with an executor that immediately resolves with the
-        // original result so the duplicate gate is armed.
-        await this.tracker.submit(record.action, () =>
-          Promise.resolve(record.result)
-        );
-        report.alreadyConfirmed.push(record.key);
+        const applied = this.tracker.observeRecovery(ref, { state: 'succeeded', result: status.result });
+        if (applied === 'confirmed') report.alreadyConfirmed.push(record.key);
+        else report.unknown.push(record.key);
         break;
       }
 
       case 'expired': {
-        // The tx was dropped.  Forget the record so a fresh submission can
-        // be made.  We do NOT re-submit here — we only clear the gate.
-        // The caller (the relay handler or a scheduled job) is responsible
-        // for broadcasting the replacement transaction exactly once.
-        this.log(
-          `recovery-service: row ${record.key} expired — forgetting for replacement`
-        );
-        this.tracker.forget(record.key);
-        report.replaced.push(record.key);
+        const applied = this.tracker.observeRecovery(ref, { state: 'expired' });
+        if (applied === 'released') report.replaced.push(record.key);
+        else if (applied === 'confirmed') report.alreadyConfirmed.push(record.key);
+        else report.stillPending.push(record.key);
         break;
       }
 
@@ -363,26 +331,6 @@ export class RecoveryService {
   private log(msg: string): void {
     (this.cfg.logger ?? console).log?.(msg);
   }
-}
-
-// ---------------------------------------------------------------------------
-// Utilities
-// ---------------------------------------------------------------------------
-
-/**
- * Extract a transaction hash from whatever shape `record.result` might be.
- * The tracker stores the executor's return value verbatim; relay executors
- * typically return `{ hash: '0x…' }` or a plain string.
- */
-function extractTxHash(result: unknown): string | null {
-  if (typeof result === 'string' && result.length > 0) return result;
-  if (result !== null && typeof result === 'object') {
-    const obj = result as Record<string, unknown>;
-    if (typeof obj['hash'] === 'string' && obj['hash'].length > 0) return obj['hash'];
-    if (typeof obj['txHash'] === 'string' && obj['txHash'].length > 0) return obj['txHash'];
-    if (typeof obj['id'] === 'string' && obj['id'].length > 0) return obj['id'];
-  }
-  return null;
 }
 
 export default RecoveryService;
