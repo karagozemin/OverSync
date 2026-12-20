@@ -40,17 +40,45 @@ export interface GasPriceHistory {
   blockNumber: number;
 }
 
+export interface GasFeeTrend {
+  sampleCount: number;
+  median: string | null;
+  highPercentile: string | null;
+  freshestSampleAt: number | null;
+  sampleAgeMs: number | null;
+  freshness: 'fresh' | 'stale' | 'unavailable';
+  sufficientData: boolean;
+}
+
+export interface GasFeeTrends {
+  windowMs: number;
+  minimumSampleCount: number;
+  standard: GasFeeTrend;
+  priority: GasFeeTrend;
+}
+
+interface GasFeeSample {
+  timestamp: number;
+  standard: bigint;
+  priority: bigint;
+}
+
 /**
  * Gas Price Tracker Class
  */
 export class GasPriceTracker {
   private currentGasPrice: GasPrice;
   private priceHistory: GasPriceHistory[] = [];
+  private feeSamples: GasFeeSample[] = [];
   private congestionData: NetworkCongestion;
   private updateInterval: NodeJS.Timeout | null = null;
   private readonly MAX_HISTORY_SIZE = 100;
+  private readonly MAX_FEE_SAMPLES = 100;
+  private readonly FEE_SAMPLE_WINDOW_MS = 5 * 60_000;
+  private readonly MIN_FEE_SAMPLE_COUNT = 3;
+  private readonly FRESH_SAMPLE_MAX_AGE_MS = 60_000;
 
-  constructor() {
+  constructor(private readonly now: () => number = Date.now) {
     this.currentGasPrice = this.getDefaultGasPrice();
     this.congestionData = this.getDefaultCongestion();
   }
@@ -103,6 +131,38 @@ export class GasPriceTracker {
   getGasPriceHistory(limit?: number): GasPriceHistory[] {
     const history = [...this.priceHistory];
     return limit ? history.slice(-limit) : history;
+  }
+
+  /**
+   * Record a fee observation without affecting transaction pricing.
+   * Samples sharing a timestamp replace one another rather than inflating counts.
+   */
+  recordFeeSample(standard: string, priority: string, timestamp = this.now()): boolean {
+    if (!Number.isSafeInteger(timestamp) || timestamp < 0 || timestamp > this.now()) return false;
+    const standardValue = this.parseFee(standard);
+    const priorityValue = this.parseFee(priority);
+    if (standardValue === null || priorityValue === null) return false;
+
+    this.evictFeeSamples(this.now());
+    if (timestamp < this.now() - this.FEE_SAMPLE_WINDOW_MS) return false;
+    this.feeSamples = this.feeSamples.filter((sample) => sample.timestamp !== timestamp);
+    this.feeSamples.push({ timestamp, standard: standardValue, priority: priorityValue });
+    this.feeSamples.sort((a, b) => a.timestamp - b.timestamp);
+    if (this.feeSamples.length > this.MAX_FEE_SAMPLES) {
+      this.feeSamples = this.feeSamples.slice(-this.MAX_FEE_SAMPLES);
+    }
+    return true;
+  }
+
+  getFeeTrends(): GasFeeTrends {
+    const now = this.now();
+    this.evictFeeSamples(now);
+    return {
+      windowMs: this.FEE_SAMPLE_WINDOW_MS,
+      minimumSampleCount: this.MIN_FEE_SAMPLE_COUNT,
+      standard: this.summarizeFeeSamples('standard', now),
+      priority: this.summarizeFeeSamples('priority', now),
+    };
   }
 
   /**
@@ -210,6 +270,7 @@ export class GasPriceTracker {
         priorityFee: mockGasPrice.priorityFee,
         blockNumber: Math.floor(Math.random() * 1000000) + 17000000 // Mock block number
       });
+      this.recordFeeSample(mockGasPrice.standard, mockGasPrice.priorityFee);
 
       // Trim history if needed
       if (this.priceHistory.length > this.MAX_HISTORY_SIZE) {
@@ -220,6 +281,65 @@ export class GasPriceTracker {
     } catch (error) {
       console.error('❌ Failed to update gas prices:', error);
     }
+  }
+
+  private parseFee(value: string): bigint | null {
+    if (!/^\d+$/.test(value)) return null;
+    try {
+      return BigInt(value);
+    } catch {
+      return null;
+    }
+  }
+
+  private evictFeeSamples(now: number): void {
+    const cutoff = now - this.FEE_SAMPLE_WINDOW_MS;
+    this.feeSamples = this.feeSamples.filter((sample) => sample.timestamp >= cutoff);
+  }
+
+  private summarizeFeeSamples(fee: 'standard' | 'priority', now: number): GasFeeTrend {
+    const values = this.feeSamples.map((sample) => sample[fee]);
+    const sorted = [...values].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const freshestSampleAt = this.feeSamples.at(-1)?.timestamp ?? null;
+    const sampleAgeMs = freshestSampleAt === null ? null : Math.max(0, now - freshestSampleAt);
+    const sufficientData = sorted.length >= this.MIN_FEE_SAMPLE_COUNT;
+
+    if (!sufficientData) {
+      return {
+        sampleCount: sorted.length,
+        median: null,
+        highPercentile: null,
+        freshestSampleAt,
+        sampleAgeMs,
+        freshness:
+          sampleAgeMs === null
+            ? 'unavailable'
+            : sampleAgeMs > this.FRESH_SAMPLE_MAX_AGE_MS
+              ? 'stale'
+              : 'fresh',
+        sufficientData: false,
+      };
+    }
+
+    const middle = Math.floor(sorted.length / 2);
+    let median: string;
+    if (sorted.length % 2 === 0) {
+      const sum = sorted[middle - 1] + sorted[middle];
+      median = `${sum / 2n}${sum % 2n === 1n ? '.5' : ''}`;
+    } else {
+      median = sorted[middle].toString();
+    }
+    const highPercentileIndex = Math.ceil(sorted.length * 0.95) - 1;
+
+    return {
+      sampleCount: sorted.length,
+      median,
+      highPercentile: sorted[highPercentileIndex].toString(),
+      freshestSampleAt,
+      sampleAgeMs,
+      freshness: sampleAgeMs !== null && sampleAgeMs > this.FRESH_SAMPLE_MAX_AGE_MS ? 'stale' : 'fresh',
+      sufficientData: true,
+    };
   }
 
   /**

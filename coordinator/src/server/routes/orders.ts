@@ -151,6 +151,13 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
 
   router.get("/orders/:id/transitions", async (req, res, next) => {
     const id = req.params.id;
+    if (req.query.network !== undefined && req.query.network !== network) {
+      res.status(400).json({
+        error: "network_mismatch",
+        message: `This coordinator serves ${network}, not ${String(req.query.network)}`
+      });
+      return;
+    }
     try {
       const order = await orders.get(id);
       if (!order) {
@@ -161,7 +168,7 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
       // Refused attempts are part of the audit trail but are reported
       // separately: they never changed the order status.
       const rejectedTransitions = await orders.getRejectedTransitions(id);
-      res.json({ transitions, rejectedTransitions });
+      res.json({ status: order.status, transitions, rejectedTransitions });
     } catch (err) {
       next(err);
     }
@@ -273,6 +280,13 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
   // Parameterized routes come AFTER specific routes
 router.get("/orders/:id", async (req, res, next) => {
     const id = req.params.id;
+    if (req.query.network !== undefined && req.query.network !== network) {
+      res.status(400).json({
+        error: "network_mismatch",
+        message: `This coordinator serves ${network}, not ${String(req.query.network)}`
+      });
+      return;
+    }
     try {
       const order = await orders.get(id);
       if (!order) {

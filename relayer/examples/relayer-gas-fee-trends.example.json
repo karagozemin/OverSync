@@ -1,0 +1,24 @@
+{
+  "gasFeeTrends": {
+    "windowMs": 300000,
+    "minimumSampleCount": 3,
+    "standard": {
+      "sampleCount": 6,
+      "median": "21",
+      "highPercentile": "27",
+      "freshestSampleAt": 1797800000000,
+      "sampleAgeMs": 12000,
+      "freshness": "fresh",
+      "sufficientData": true
+    },
+    "priority": {
+      "sampleCount": 6,
+      "median": "3",
+      "highPercentile": "5",
+      "freshestSampleAt": 1797800000000,
+      "sampleAgeMs": 12000,
+      "freshness": "fresh",
+      "sufficientData": true
+    }
+  }
+}
