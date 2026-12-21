@@ -739,7 +739,7 @@ export class RelaySubmissionTracker {
       () => this.inflight.delete(key),
       () => this.inflight.delete(key)
     );
-    this.inflight.set(key, promise as Promise<RelayOutcome>);
+    this.inflight.set(key, promise as Promise<RelayOutcome<unknown>>);
     return promise;
   }
 

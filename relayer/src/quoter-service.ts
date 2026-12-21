@@ -168,7 +168,16 @@ export class QuoterService {
         throw new RelayRefusalError('COORDINATOR_QUOTE_MISMATCH');
       }
 
-      return executor();
+      const result = await executor();
+      const txHash =
+        typeof result === "object" && result !== null && "txHash" in result &&
+        typeof (result as { txHash?: unknown }).txHash === "string"
+          ? (result as { txHash: string }).txHash
+          : "";
+      return {
+        txHash,
+        broadcast: async () => result
+      };
     });
   }
 

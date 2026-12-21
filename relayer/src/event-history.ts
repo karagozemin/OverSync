@@ -59,7 +59,7 @@ export type EventHistoryCursorRejection =
   | 'filter_mismatch';
 
 export type EventHistoryCursorOutcome =
-  | { ok: true }
+  | { ok: true; cursor: EventHistoryCursor }
   | { ok: false; reason: EventHistoryCursorRejection; message: string };
 
 export interface EventHistoryPage {

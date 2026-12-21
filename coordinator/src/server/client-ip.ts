@@ -9,7 +9,7 @@ export interface TrustedProxyPolicy {
 }
 
 export function normalizeIp(raw: string): string | undefined {
-  let value = raw.trim();
+  let value = raw?.trim() ?? "";
   if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
   const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value);
   const withPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(value);

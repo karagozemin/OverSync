@@ -324,7 +324,11 @@ export class RecoveryService {
         // Re-submit with an executor that immediately resolves with the
         // original result so the duplicate gate is armed.
         await this.tracker.submit(record.action, () =>
-          Promise.resolve(record.result)
+          Promise.resolve({
+            txHash: record.txHash ?? "",
+            network: record.network,
+            broadcast: async () => record.result
+          })
         );
         report.alreadyConfirmed.push(record.key);
         break;
