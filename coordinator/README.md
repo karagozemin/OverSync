@@ -136,6 +136,36 @@ The schema in `coordinator/migrations/` is applied automatically on startup.
 All migrations are idempotent, so it's safe to run the coordinator against
 an existing database.
 
+## Offline daily order report
+
+The reporting command reads only the persisted database and never starts chain listeners:
+
+```bash
+cd coordinator
+pnpm report:daily --from 2026-12-20 --to 2026-12-21 --format json
+pnpm report:daily --from 2026-12-20 --to 2026-12-21 --format csv
+```
+
+Both formats include explicit UTC days and separate `eth_to_xlm` /
+`xlm_to_eth` counts for creations, completions, refunds, and failures.
+
+## Read-only history consistency check
+
+Use the repository/service API for a bounded, resumable scan:
+
+```ts
+let cursor;
+do {
+  const page = await orders.checkOrderHistoryConsistency(50, cursor);
+  console.log(JSON.stringify(page));
+  cursor = page.nextCursor ?? undefined;
+} while (cursor);
+```
+
+Diagnostics are aggregate and redacted: `missing_history`,
+`inconsistent_final_state`, and `chronology_error`. Rejected transitions are
+counted separately and never mutate the stored order state.
+
 ## Restart safety (cursors and replay)
 
 The coordinator persists the last fully processed Ethereum block and Soroban

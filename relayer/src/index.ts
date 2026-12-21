@@ -3490,21 +3490,34 @@ app.post('/api/trigger-test-events', async (req, res) => {
 // Event history endpoint
 app.get('/api/events', async (req, res) => {
   try {
-    const { limit, offset, eventType, orderId } = req.query;
+    const { limit, offset, eventType, orderId, cursor, cursorMode } = req.query;
     
     const result = eventHistoryManager.queryEvents({
       limit: limit ? parseInt(limit as string) : 50,
       offset: offset ? parseInt(offset as string) : 0,
       eventTypes: eventType ? [eventType as any] : undefined,
-      orderHashes: orderId ? [orderId as string] : undefined
+      orderHashes: orderId ? [orderId as string] : undefined,
+      cursor: typeof cursor === 'string' ? cursor : undefined,
+      cursorMode: cursorMode === 'true' || typeof cursor === 'string'
     });
+
+    if (result.cursorOutcome && !result.cursorOutcome.ok) {
+      res.status(400).json({
+        success: false,
+        error: 'invalid_cursor',
+        reason: result.cursorOutcome.reason,
+        message: result.cursorOutcome.message
+      });
+      return;
+    }
     
     const events = result.events;
 
     res.json({
       success: true,
       events,
-      total: events.length
+      total: result.pagination.total,
+      pagination: result.pagination
     });
   } catch (error) {
     res.status(500).json({

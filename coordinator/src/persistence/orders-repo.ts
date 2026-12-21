@@ -4,6 +4,7 @@ import type {
   OrderFailureCode,
   OrderTransitionAction
 } from "../state-machine/order-machine.js";
+import { ORDER_FAILURE_CODES } from "../state-machine/order-machine.js";
 
 type DatabaseT = Database;
 type Statement = ReturnType<DatabaseT["prepare"]>;
@@ -116,6 +117,59 @@ export interface OrderRejectedTransition {
   /** Which writer refused it: `order-service`, `ethereum-listener`, … */
   writer: string;
   timestamp: number;
+}
+
+export interface RejectedTransitionSummary {
+  windowStart: number;
+  windowEnd: number;
+  total: number;
+  byCategory: Record<string, number>;
+  byCode: Record<string, number>;
+  readSucceeded: true;
+}
+
+export interface DailyDirectionCounts {
+  eth_to_xlm: number;
+  xlm_to_eth: number;
+  total: number;
+}
+
+export interface DailyOrderMilestone {
+  day: string;
+  created: DailyDirectionCounts;
+  completed: DailyDirectionCounts;
+  refunded: DailyDirectionCounts;
+  failed: DailyDirectionCounts;
+}
+
+export interface DailyOrderCompletionReport {
+  startDay: string;
+  endDay: string;
+  days: DailyOrderMilestone[];
+}
+
+export type OrderConsistencyDiagnostic =
+  | "missing_history"
+  | "inconsistent_final_state"
+  | "chronology_error";
+
+export interface OrderConsistencyIssue {
+  orderId: string;
+  diagnostics: OrderConsistencyDiagnostic[];
+  rejectedTransitions: number;
+}
+
+export interface OrderConsistencyReport {
+  summary: {
+    scanned: number;
+    missingHistory: number;
+    inconsistentFinalStates: number;
+    chronologyErrors: number;
+    rejectedOnly: number;
+  };
+  issues: OrderConsistencyIssue[];
+  nextCursor: { createdAt: number; publicId: string } | null;
+  complete: boolean;
 }
 
 export interface RejectedTransitionInput {
@@ -247,6 +301,8 @@ export class OrdersRepository {
   private readonly upsertCursorStmt: Statement;
   private readonly insertProcessedEventStmt: Statement;
   private readonly hasProcessedEventStmt: Statement;
+  private readonly allOrdersPage: Statement;
+  private readonly rejectedInWindow: Statement;
 
   constructor(private readonly db: DatabaseT) {
     this.insertStmt = db.prepare(`
@@ -389,6 +445,24 @@ export class OrdersRepository {
     this.hasProcessedEventStmt = db.prepare(
       "SELECT event_key FROM processed_chain_events WHERE event_key = ?"
     );
+    this.allOrdersPage = db.prepare(`
+      SELECT * FROM orders
+      WHERE (
+        :hasCursor = 0
+        OR created_at < :cursorCreatedAt
+        OR (created_at = :cursorCreatedAt AND public_id < :cursorPublicId)
+      )
+      ORDER BY created_at DESC, public_id DESC
+      LIMIT :limit
+    `);
+    this.rejectedInWindow = db.prepare(`
+      SELECT created_at, payload_json
+      FROM order_events
+      WHERE event_type = :eventType
+        AND created_at >= :windowStart
+        AND created_at <= :windowEnd
+      ORDER BY created_at ASC, id ASC
+    `);
   }
 
   async getChainCursor(chain: ChainName): Promise<ChainCursor | null> {
@@ -534,6 +608,72 @@ export class OrdersRepository {
     return rows.map(rowToOrder);
   }
 
+  /** Read-only keyset page for repository-wide consistency scans. */
+  async findOrderPage(
+    limit: number,
+    before?: { createdAt: number; publicId: string }
+  ): Promise<OrderRow[]> {
+    const rows = await this.all<OrderDbRow>(this.allOrdersPage, {
+      limit,
+      hasCursor: before ? 1 : 0,
+      cursorCreatedAt: before?.createdAt ?? 0,
+      cursorPublicId: before?.publicId ?? ""
+    });
+    return rows.map(rowToOrder);
+  }
+
+  /**
+   * Aggregate refused transitions for a fixed recent window. This method
+   * deliberately returns no order or event fields; read failures throw so
+   * callers can distinguish them from a successful empty window.
+   */
+  async getRejectedTransitionSummary(
+    windowSeconds = 3600,
+    nowSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<RejectedTransitionSummary> {
+    const boundedWindow = Math.max(1, Math.min(86400 * 30, Math.trunc(windowSeconds)));
+    const end = Math.trunc(nowSeconds);
+    const start = end - boundedWindow;
+    const rows = await this.all<{ created_at: number; payload_json: string }>(
+      this.rejectedInWindow,
+      {
+        eventType: TRANSITION_REJECTED_EVENT,
+        windowStart: start,
+        windowEnd: end
+      }
+    );
+
+    const byCategory: Record<string, number> = {};
+    const byCode: Record<string, number> = {};
+    const knownCodes = new Set<string>(Object.values(ORDER_FAILURE_CODES));
+
+    for (const row of rows) {
+      let payload: Partial<OrderRejectedTransition> = {};
+      try {
+        payload = JSON.parse(row.payload_json) as Partial<OrderRejectedTransition>;
+      } catch {
+        // A malformed historical payload is observable only as an unknown
+        // aggregate, never through raw fields or the public ID.
+      }
+      const code = typeof payload.code === "string" && knownCodes.has(payload.code)
+        ? payload.code
+        : "unknown";
+      const action = payload.action ?? null;
+      const category = action ?? "unknown";
+      byCategory[category] = (byCategory[category] ?? 0) + 1;
+      byCode[code] = (byCode[code] ?? 0) + 1;
+    }
+
+    return {
+      windowStart: start,
+      windowEnd: end,
+      total: rows.length,
+      byCategory,
+      byCode,
+      readSucceeded: true
+    };
+  }
+
   async getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {
     const order = await this.findByPublicId(publicId);
     if (!order) return [];
@@ -613,6 +753,186 @@ export class OrdersRepository {
   /** Number of refused transitions recorded for an order. */
   async countRejectedTransitions(publicId: string): Promise<number> {
     return (await this.getRejectedTransitions(publicId)).length;
+  }
+
+  async getDailyOrderCompletionReport(
+    startDay: string,
+    endDay: string
+  ): Promise<DailyOrderCompletionReport> {
+    const daySeconds = (day: string): number => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error(`invalid UTC day: ${day}`);
+      const ms = Date.parse(`${day}T00:00:00.000Z`);
+      if (!Number.isFinite(ms)) throw new Error(`invalid UTC day: ${day}`);
+      return Math.floor(ms / 1000);
+    };
+
+    const start = daySeconds(startDay);
+    const end = daySeconds(endDay) + 86400;
+    if (end <= start) throw new Error("end day must not precede start day");
+
+    const eventRows = await this.all<{ direction: Direction; payload_json: string; created_at: number; public_id: string }>(
+      this.db.prepare(`
+        SELECT o.direction, o.public_id, oe.payload_json, oe.created_at
+        FROM order_events oe
+        JOIN orders o ON o.id = oe.order_id
+        WHERE oe.event_type = :eventType
+          AND oe.created_at >= :start AND oe.created_at < :end
+      `),
+      { eventType: TRANSITION_SUMMARY_EVENT, start, end }
+    );
+
+    const days = new Map<string, DailyOrderMilestone>();
+    for (let cursor = start; cursor < end; cursor += 86400) {
+      const day = new Date(cursor * 1000).toISOString().slice(0, 10);
+      days.set(day, {
+        day,
+        created: { eth_to_xlm: 0, xlm_to_eth: 0, total: 0 },
+        completed: { eth_to_xlm: 0, xlm_to_eth: 0, total: 0 },
+        refunded: { eth_to_xlm: 0, xlm_to_eth: 0, total: 0 },
+        failed: { eth_to_xlm: 0, xlm_to_eth: 0, total: 0 }
+      });
+    }
+
+    const countDirection = (
+      bucket: DailyDirectionCounts,
+      direction: Direction
+    ): void => {
+      bucket[direction] += 1;
+      bucket.total += 1;
+    };
+
+    // createdRows above lacks created_at; use a second bounded read so the
+    // aggregate remains independent of in-memory listeners.
+    const createdWithTimestamp = await this.all<{ direction: Direction; created_at: number }>(
+      this.db.prepare(`
+        SELECT direction, created_at FROM orders
+        WHERE created_at >= :start AND created_at < :end
+      `),
+      { start, end }
+    );
+    for (const row of createdWithTimestamp) {
+      const day = new Date(Number(row.created_at) * 1000).toISOString().slice(0, 10);
+      const milestone = days.get(day);
+      if (milestone) countDirection(milestone.created, row.direction);
+    }
+
+    const countedMilestones = new Map<OrderStatus, Set<string>>();
+    countedMilestones.set("completed", new Set());
+    countedMilestones.set("refunded", new Set());
+    countedMilestones.set("failed", new Set());
+
+    for (const row of eventRows) {
+      let payload: { to?: OrderStatus } = {};
+      try {
+        payload = JSON.parse(row.payload_json) as { to?: OrderStatus };
+      } catch {
+        continue;
+      }
+      const to = payload.to;
+      if (to !== "completed" && to !== "refunded" && to !== "failed") continue;
+      const day = new Date(Number(row.created_at) * 1000).toISOString().slice(0, 10);
+      const milestone = days.get(day);
+      if (!milestone) continue;
+      const key = `${to}:${row.public_id}`;
+      const seen = countedMilestones.get(to)!;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      countDirection(milestone[to], row.direction);
+    }
+
+    return {
+      startDay,
+      endDay,
+      days: [...days.values()]
+    };
+  }
+
+  async checkOrderHistoryConsistency(
+    limit: number,
+    before?: { createdAt: number; publicId: string }
+  ): Promise<OrderConsistencyReport> {
+    const boundedLimit = Math.max(1, Math.min(500, Math.trunc(limit)));
+    const rows = await this.findOrderPage(boundedLimit + 1, before);
+    const page = rows.slice(0, boundedLimit);
+    const complete = rows.length <= boundedLimit;
+    const last = page[page.length - 1];
+    const nextCursor = !complete && last
+      ? { createdAt: last.createdAt, publicId: last.publicId }
+      : null;
+
+    const rank: Record<OrderStatus, number> = {
+      announced: 0,
+      src_locked: 1,
+      dst_locked: 2,
+      secret_revealed: 3,
+      completed: 4,
+      refunded: 4,
+      failed: 4,
+      expired: 4
+    };
+
+    let missingHistory = 0;
+    let inconsistentFinalStates = 0;
+    let chronologyErrors = 0;
+    let rejectedOnly = 0;
+    const issues: OrderConsistencyIssue[] = [];
+
+    for (const order of page) {
+      const transitions = await this.getTransitions(order.publicId);
+      const rejected = await this.getRejectedTransitions(order.publicId);
+      const diagnostics: OrderConsistencyDiagnostic[] = [];
+
+      if (transitions.length === 0) {
+        diagnostics.push("missing_history");
+        missingHistory += 1;
+      } else {
+        const finalTransition = transitions[transitions.length - 1]!;
+        if (finalTransition.to !== order.status) {
+          diagnostics.push("inconsistent_final_state");
+          inconsistentFinalStates += 1;
+        }
+      }
+
+      let previousRank = -1;
+      let previousTimestamp = -1;
+      for (const transition of transitions) {
+        const nextRank = rank[transition.to];
+        if (nextRank < previousRank ||
+            (transition.timestamp < previousTimestamp)) {
+          if (!diagnostics.includes("chronology_error")) {
+            diagnostics.push("chronology_error");
+            chronologyErrors += 1;
+          }
+          break;
+        }
+        previousRank = nextRank;
+        previousTimestamp = transition.timestamp;
+      }
+
+      if (diagnostics.length === 0 && rejected.length > 0) {
+        rejectedOnly += 1;
+      }
+      if (diagnostics.length > 0) {
+        issues.push({
+          orderId: `${order.publicId.slice(0, 8)}…`,
+          diagnostics,
+          rejectedTransitions: rejected.length
+        });
+      }
+    }
+
+    return {
+      summary: {
+        scanned: page.length,
+        missingHistory,
+        inconsistentFinalStates,
+        chronologyErrors,
+        rejectedOnly
+      },
+      issues,
+      nextCursor,
+      complete
+    };
   }
 
   async recordSrcLock(input: {

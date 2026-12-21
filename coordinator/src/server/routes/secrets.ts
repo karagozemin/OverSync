@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { SecretService } from "../../services/secret-service.js";
 import { isTransitionRejection } from "../../services/order-service.js";
 import type { RequestHandler } from "express";
+import { isTransitionRejection } from "../../services/order-service.js";
 
 export interface SecretsRoutesOptions {
   /** CORS middleware to gate the secret route. */

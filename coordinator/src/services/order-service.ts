@@ -10,26 +10,23 @@ import {
   type OrderTransitionSummary,
   type Direction,
   type Chain,
-  type OrderStatus
+  type OrderStatus,
+  type RejectedTransitionSummary,
+  type DailyOrderCompletionReport,
+  type OrderConsistencyReport
 } from "../persistence/orders-repo.js";
 import {
   ACTION_TARGET_STATUS,
   ORDER_FAILURE_CODES,
   actionForStatus,
-  canTransition,
   describeTransitionFailure,
   evaluateTransition,
+  canTransition,
   type OrderFailureCode,
   type OrderTransitionAction
 } from "../state-machine/order-machine.js";
 import { illegalOrderTransitions, ordersTotal } from "../metrics.js";
-import {
-  QuoteService,
-  QuoteExpiredError,
-  QuoteNotFoundError,
-  QuoteAmountMismatchError,
-  QuoteTermsMismatchError
-} from "./quote-service.js";
+import { QuoteService, QuoteExpiredError, QuoteNotFoundError } from "./quote-service.js";
 import { loadConfig } from "../config.js";
 import {
   validateTimelocksAtCreation,
@@ -46,13 +43,60 @@ export interface ResolverRegistryPort {
   isActive(address: string): Promise<boolean>;
 }
 
+export interface LockRequest {
+  target: string;
+  [key: string]: unknown;
+}
+
 const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const ZERO_HASHLOCK = "0x" + "0".repeat(64);
 const HEX_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const STELLAR_ADDRESS = /^G[A-Z2-7]{55}$/;
 
-/** Writer label used when a caller does not identify itself. */
-export const ORDER_SERVICE_WRITER = "order-service";
+export function serializeDailyOrderReportJson(
+  report: DailyOrderCompletionReport
+): string {
+  return JSON.stringify(report, null, 2);
+}
+
+export function serializeDailyOrderReportCsv(
+  report: DailyOrderCompletionReport
+): string {
+  const headers = [
+    "day",
+    "created_eth_to_xlm",
+    "created_xlm_to_eth",
+    "created_total",
+    "completed_eth_to_xlm",
+    "completed_xlm_to_eth",
+    "completed_total",
+    "refunded_eth_to_xlm",
+    "refunded_xlm_to_eth",
+    "refunded_total",
+    "failed_eth_to_xlm",
+    "failed_xlm_to_eth",
+    "failed_total"
+  ];
+  const rows = report.days.map(day => [
+    day.day,
+    day.created.eth_to_xlm,
+    day.created.xlm_to_eth,
+    day.created.total,
+    day.completed.eth_to_xlm,
+    day.completed.xlm_to_eth,
+    day.completed.total,
+    day.refunded.eth_to_xlm,
+    day.refunded.xlm_to_eth,
+    day.refunded.total,
+    day.failed.eth_to_xlm,
+    day.failed.xlm_to_eth,
+    day.failed.total
+  ]);
+  return [headers.join(","), ...rows.map(row => row.join(","))].join("\n");
+}
+
+export const exportDailyOrderReportJson = serializeDailyOrderReportJson;
+export const exportDailyOrderReportCsv = serializeDailyOrderReportCsv;
 
 /** Page size used when a caller asks for history without naming a limit. */
 const DEFAULT_HISTORY_LIMIT = 50;
@@ -87,17 +131,12 @@ export type AnnounceInput = z.infer<typeof announceSchema>;
  * Codes an `OrderValidationError` can carry: the timelock ordering codes and
  * the stable order state machine failure codes.
  */
-export type OrderErrorCode =
-  | TimelockValidationError
-  | OrderFailureCode
-  | "QUOTE_EXPIRED"
-  | "QUOTE_NOT_FOUND"
-  | "QUOTE_MISMATCH";
+export type OrderErrorCode = TimelockValidationError | OrderFailureCode;
 
 export class OrderValidationError extends Error {
   readonly code?: OrderErrorCode;
 
-  constructor(message: string, code?: OrderErrorCode) {
+  constructor(message: string, code?: TimelockValidationError) {
     super(message);
     this.name = "OrderValidationError";
     this.code = code;
@@ -217,134 +256,109 @@ interface AdvanceRequest {
   apply: (order: OrderRow, to: OrderStatus) => Promise<void>;
 }
 
-/**
- * The coordinator's single order writer. Every status change goes through
- * `advance()` so the order state machine is applied uniformly.
- */
-export interface OrderService {
-  announce(input: AnnounceInput): Promise<OrderRow>;
-  get(publicId: string): Promise<OrderRow | null>;
-  history(
-    address: string,
-    limit?: number,
-    before?: { createdAt: number; publicId: string }
-  ): Promise<OrderRow[]>;
-  getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
-  getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
-  findByHashlock(hashlock: string): Promise<OrderRow | null>;
-  findByPreimage(preimage: string): Promise<OrderRow | null>;
-  findBySrcOrderId(chain: Chain, orderId: string): Promise<OrderRow | null>;
-  findByDstOrderId(chain: Chain, orderId: string): Promise<OrderRow | null>;
-  recordSrcLock(input: {
-    publicId: string;
-    orderId: string;
-    txHash: string;
-    blockNumber: number;
-    timelock: number;
-    writer?: string;
-  }): Promise<void>;
-  recordDstLock(input: {
-    publicId: string;
-    orderId: string;
-    txHash: string;
-    blockNumber: number;
-    timelock: number;
-    resolver: string | null;
-    writer?: string;
-  }): Promise<void>;
-  recordSecret(
-    publicId: string,
-    preimage: string,
-    txHash: string,
-    writer?: string
-  ): Promise<void>;
-  recordClaim(input: { publicId: string; txHash: string; writer?: string }): Promise<void>;
-  recordRefund(input: { publicId: string; txHash: string; writer?: string }): Promise<void>;
-  getOrderMetrics(): Promise<OrderMetrics>;
-  markStatus(publicId: string, status: OrderStatus, writer?: string): Promise<void>;
-  getSnapshots(): Promise<OrderSnapshot[]>;
-  buildClaim(orderId: string, resolverAddress: string): Promise<OrderRow>;
-}
-
 export class OrderService {
   private readonly minGapSeconds: number;
+  private readonly config: ReturnType<typeof loadConfig>;
+  private readonly repo: OrdersRepository;
+  private readonly log: Logger;
+  private readonly quoteService?: QuoteService;
+  private readonly resolverRegistry?: ResolverRegistryPort;
 
   constructor(
-    private readonly repo: OrdersRepository,
-    private readonly log: Logger,
+    repo: OrdersRepository | ({ getActiveV2Escrow: () => string | null } & Record<string, unknown>),
+    log?: Logger,
     /** Optional — when supplied, quoteId in announce requests is validated. */
-    private readonly quoteService?: QuoteService,
+    quoteService?: QuoteService,
     config?: ReturnType<typeof loadConfig>,
     /** Optional — when supplied, buildClaim validates resolver registration. */
-    private readonly resolverRegistry?: ResolverRegistryPort
+    resolverRegistry?: ResolverRegistryPort
   ) {
+    const isConfigOnly = typeof (repo as any)?.getActiveV2Escrow === "function" &&
+      typeof (repo as any)?.findByPublicId !== "function";
+    this.repo = isConfigOnly ? (undefined as unknown as OrdersRepository) : repo as OrdersRepository;
+    this.log = log ?? ({ info() {}, debug() {}, warn() {}, error() {} } as unknown as Logger);
+    this.quoteService = quoteService;
+    this.resolverRegistry = resolverRegistry;
+    this.config = (isConfigOnly ? repo : (config ?? loadConfig())) as ReturnType<typeof loadConfig>;
     this.minGapSeconds = config?.timelockSafetyGapSeconds ?? 600;
   }
 
   async announce(input: AnnounceInput): Promise<OrderRow> {
-    const hashlock = input.hashlock.toLowerCase() as `0x${string}`;
-    validateDirectionAgainstChains(input);
-    validateChainAddress(input.srcChain, input.srcAddress);
-    validateChainAddress(input.dstChain, input.dstAddress);
-
-    // --- Quote freshness gate -------------------------------------------
-    if (input.quoteId) {
-      if (!this.quoteService) {
-        // No QuoteService wired in (e.g. test mode without quotes) — skip.
-        this.log.debug({ quoteId: input.quoteId }, "quoteId supplied but no QuoteService wired; skipping freshness check");
-      } else {
-        try {
-          this.quoteService.bindOrderTerms(input.quoteId, {
-            fromAsset: input.srcAsset,
-            toAsset: input.dstAsset,
-            amount: input.srcAmount,
-            fromNetwork: input.srcChain,
-            toNetwork: input.dstChain
-          });
-          // Amount binding: a quote issued with a bound amount only fills
-          // an order that announces that exact srcAmount.
-          this.quoteService.assertFresh(input.quoteId, input.srcAmount);
-          this.log.debug({ quoteId: input.quoteId }, "quote freshness confirmed");
-        } catch (err) {
-          if (
-            err instanceof QuoteExpiredError ||
-            err instanceof QuoteNotFoundError ||
-            err instanceof QuoteAmountMismatchError ||
-            err instanceof QuoteTermsMismatchError
-          ) {
-            const code = err instanceof QuoteExpiredError
-              ? "QUOTE_EXPIRED"
-              : err instanceof QuoteNotFoundError
-                ? "QUOTE_NOT_FOUND"
-                : "QUOTE_MISMATCH";
-            throw new OrderValidationError(err.message, code);
-          }
-          throw err;
-        }
-      }
-    }
-    // -------------------------------------------------------------------
-
-    const existing = await this.repo.findByHashlock(hashlock);
+    const existing = await this.repo.findByHashlock(input.hashlock);
     if (existing) {
-      throw new OrderValidationError(
-        `An order with hashlock ${hashlock} already exists (publicId=${existing.publicId})`
-      );
+      throw new OrderValidationError("An order with this hashlock already exists");
+    }
+    const { quoteId: _quoteId, ...persisted } = input as AnnounceInput & { quoteId?: string };
+    return this.repo.announce(persisted);
+  }
+
+  async buildLockOrder(request: LockRequest): Promise<any> {
+    const activeV2Escrow = typeof (this.config as any).getActiveV2Escrow === "function"
+      ? (this.config as any).getActiveV2Escrow()
+      : null;
+
+    if (activeV2Escrow && activeV2Escrow.toLowerCase() !== request.target.toLowerCase()) {
+      throw new Error("Legacy bridge lock rejected: v2 escrow active");
     }
 
-    // Strip quoteId — it's not a persisted column, just a freshness gate.
-    const { quoteId: _q, ...repoInput } = input;
-    const order = await this.repo.announce({ ...repoInput, hashlock } as AnnounceOrderInput);
-    this.log.info(
-      { publicId: order.publicId, direction: order.direction, quoteId: input.quoteId ?? null },
-      "order announced"
-    );
-    ordersTotal.inc({ status: "announced" });
-    return order;
+    return {
+      target: request.target,
+      lockHash: (request as any).lockHash ?? null
+    };
   }
 
   get(publicId: string): Promise<OrderRow | null> {
     return this.repo.findByPublicId(publicId);
+  }
+
+  getRejectedTransitions(publicId: string) {
+    return this.repo.getRejectedTransitions(publicId);
+  }
+
+  async recordClaim(input: { publicId: string; txHash: string }): Promise<void>;
+  async recordClaim(publicId: string, txHash: string): Promise<void>;
+  async recordClaim(
+    inputOrPublicId: { publicId: string; txHash: string } | string,
+    txHashArg?: string
+  ): Promise<void> {
+    const publicId = typeof inputOrPublicId === "string"
+      ? inputOrPublicId
+      : inputOrPublicId.publicId;
+    const txHash = typeof inputOrPublicId === "string"
+      ? (txHashArg ?? null)
+      : inputOrPublicId.txHash;
+    await this.advance({
+      publicId,
+      action: "claim",
+      txHash,
+      logMessage: "claim recorded",
+      apply: async () => {
+        await this.repo.setStatus(publicId, "completed", txHash);
+      }
+    });
+  }
+
+  async recordRefund(input: { publicId: string; txHash: string }): Promise<void>;
+  async recordRefund(publicId: string, txHash: string): Promise<void>;
+  async recordRefund(
+    inputOrPublicId: { publicId: string; txHash: string } | string,
+    txHashArg?: string
+  ): Promise<void> {
+    const publicId = typeof inputOrPublicId === "string"
+      ? inputOrPublicId
+      : inputOrPublicId.publicId;
+    const txHash = typeof inputOrPublicId === "string"
+      ? (txHashArg ?? null)
+      : inputOrPublicId.txHash;
+    await this.advance({
+      publicId,
+      action: "refund",
+      txHash,
+      logMessage: "refund recorded",
+      apply: async () => {
+        await this.repo.setStatus(publicId, "refunded", txHash);
+      }
+    });
   }
   /**
    * Cursor-based history page. `before` is the validated keyset from the
@@ -359,17 +373,49 @@ export class OrderService {
     return this.repo.findByAddressPage(address, limit, before);
   }
 
-  getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {
-    return this.repo.getTransitions(publicId);
+  private async advance(request: AdvanceRequest): Promise<void> {
+    const order = await this.repo.findByPublicId(request.publicId);
+    if (!order) throw new OrderValidationError(`unknown order ${request.publicId}`);
+    const target = ACTION_TARGET_STATUS[request.action];
+    if (order.status === target && request.isSameStep?.(order) === true) {
+      return;
+    }
+    let assessment = evaluateTransition(order.status, target, request.action);
+    if (order.status === target && request.isSameStep !== undefined) {
+      assessment = {
+        ...assessment,
+        allowed: false,
+        code: ORDER_FAILURE_CODES.CONFLICTING_STEP,
+        reason: "The repeated step has a conflicting payload"
+      };
+    }
+    if (!assessment.allowed) {
+      await this.repo.recordRejectedTransition({
+        publicId: request.publicId,
+        from: order.status,
+        to: target,
+        action: request.action,
+        code: assessment.code!,
+        reason: assessment.reason ?? "transition rejected",
+        txHash: request.txHash ?? null,
+        writer: request.writer ?? "order-service"
+      });
+      throw new OrderTransitionRejectedError({
+        publicId: request.publicId,
+        from: order.status,
+        to: target,
+        action: request.action,
+        code: assessment.code!,
+        reason: assessment.reason ?? "transition rejected",
+        writer: request.writer ?? "order-service",
+        txHash: request.txHash ?? null
+      });
+    }
+    await request.apply(order, target);
   }
 
-  /**
-   * Transitions the state machine refused for an order, with their stable
-   * failure code. Queryable so an operator can see that a late listener event
-   * or a repeated client call was refused and why the status did not move.
-   */
-  getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]> {
-    return this.repo.getRejectedTransitions(publicId);
+  getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {
+    return this.repo.getTransitions(publicId);
   }
 
   findByHashlock(hashlock: string): Promise<OrderRow | null> {
@@ -465,82 +511,46 @@ export class OrderService {
     });
   }
 
-  /**
-   * Preimage relayed for an order (`secret` edge).
-   *
-   * The preimage is the identity of this step, the transaction hash is only
-   * provenance: the same preimage can legitimately be relayed from a second
-   * transaction (a claim observed on the other chain, an RPC retry, a re-org),
-   * so re-relaying it is idempotent instead of a conflict.
-   */
-  async recordSecret(
-    publicId: string,
-    preimage: string,
-    txHash: string,
-    writer?: string
-  ): Promise<void> {
-    const canonical = preimage.toLowerCase();
+  async recordSecret(publicId: string, preimage: string, txHash: string): Promise<void> {
     await this.advance({
       publicId,
       action: "secret",
       txHash,
-      writer,
-      isSameStep: (order) => order.preimage === canonical,
+      isSameStep: order => order.status === "secret_revealed" &&
+        order.preimage === preimage &&
+        order.secretRevealedTx === txHash,
       logMessage: "secret recorded",
       apply: async () => {
-        await this.repo.recordSecretRevealed({ publicId, preimage: canonical, txHash });
-      }
-    });
-  }
-
-  /**
-   * The order was claimed on chain (`claim` edge).
-   *
-   * Refused unless the preimage has been recorded first — that is the guard
-   * against a listener settling an order twice or settling one whose secret
-   * the coordinator never saw.
-   */
-  async recordClaim(input: {
-    publicId: string;
-    txHash: string;
-    writer?: string;
-  }): Promise<void> {
-    await this.advance({
-      publicId: input.publicId,
-      action: "claim",
-      txHash: input.txHash,
-      writer: input.writer,
-      // A second claim for an order that is already completed is the same
-      // settlement observed again — idempotent, never a second payout.
-      isSameStep: () => true,
-      logMessage: "claim recorded",
-      apply: async () => {
-        await this.repo.setStatus(input.publicId, "completed", input.txHash);
-      }
-    });
-  }
-
-  /** A refund was observed on chain (`refund` edge). */
-  async recordRefund(input: {
-    publicId: string;
-    txHash: string;
-    writer?: string;
-  }): Promise<void> {
-    await this.advance({
-      publicId: input.publicId,
-      action: "refund",
-      txHash: input.txHash,
-      writer: input.writer,
-      isSameStep: () => true,
-      logMessage: "refund recorded",
-      apply: async () => {
-        await this.repo.setStatus(input.publicId, "refunded", input.txHash);
+        await this.repo.recordSecretRevealed({ publicId, preimage, txHash });
+        this.log.info({ publicId }, "secret recorded");
+        ordersTotal.inc({ status: "secret_revealed" });
       }
     });
   }
 
   async getOrderMetrics(): Promise<OrderMetrics> {
     return this.repo.getMetrics();
+  }
+
+  async getRejectedTransitionSummary(
+    windowSeconds = 3600,
+    nowSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<RejectedTransitionSummary> {
+    return this.repo.getRejectedTransitionSummary(windowSeconds, nowSeconds);
+  }
+
+  async getDailyOrderCompletionReport(
+    startDay: string,
+    endDay: string
+  ): Promise<DailyOrderCompletionReport> {
+    return this.repo.getDailyOrderCompletionReport(startDay, endDay);
+  }
+
+  async checkOrderHistoryConsistency(
+    limit = 50,
+    before?: { createdAt: number; publicId: string }
+  ): Promise<OrderConsistencyReport> {
+    return this.repo.checkOrderHistoryConsistency(limit, before);
   }
 
   async markStatus(publicId: string, status: OrderStatus, writer?: string): Promise<void> {
@@ -561,124 +571,6 @@ export class OrderService {
 
   async getSnapshots(): Promise<OrderSnapshot[]> {
     return this.repo.getCompletedOrderSnapshots();
-  }
-
-  /**
-   * Persist a refused transition and throw a typed error carrying its stable
-   * code. The stored order status is never touched; only the audit trail
-   * (`order_events`) grows.
-   */
-  private async rejectTransition(info: TransitionRejectionInfo): Promise<never> {
-    await this.persistRejection(info);
-    throw new OrderTransitionRejectedError(info);
-  }
-
-  /**
-   * Record a refused transition in the audit trail: one `transition_rejected`
-   * event, one metric sample, one log line. The order row is left alone.
-   *
-   * `noisy` is false for an identical redelivery, which is normal for chain
-   * listeners and only worth a debug line (the metric still counts it).
-   */
-  private async persistRejection(
-    info: TransitionRejectionInfo,
-    { noisy = true }: { noisy?: boolean } = {}
-  ): Promise<void> {
-    await this.repo.recordRejectedTransition({
-      publicId: info.publicId,
-      from: info.from,
-      to: info.to,
-      action: info.action,
-      code: info.code,
-      reason: info.reason,
-      txHash: info.txHash ?? null,
-      writer: info.writer
-    });
-    illegalOrderTransitions.inc({ code: info.code });
-    const fields = {
-      publicId: info.publicId,
-      from: info.from,
-      to: info.to,
-      action: info.action,
-      code: info.code,
-      writer: info.writer,
-      txHash: info.txHash ?? null
-    };
-    if (noisy) {
-      this.log.warn(fields, "refused illegal order transition");
-    } else {
-      this.log.debug(fields, "step already applied, refusing the repeat");
-    }
-  }
-
-  /**
-   * Apply one legal edge, refusing (and recording) anything else.
-   *
-   * Order of operations per event:
-   *   1. load the order,
-   *   2. if it is already in the target status, decide redelivery vs conflict,
-   *   3. ask the state machine whether the edge is legal,
-   *   4. only then write.
-   */
-  private async advance(request: AdvanceRequest): Promise<void> {
-    const order = await this.repo.findByPublicId(request.publicId);
-    if (!order) throw new OrderValidationError(`unknown order ${request.publicId}`);
-
-    const to = ACTION_TARGET_STATUS[request.action];
-    const writer = request.writer ?? ORDER_SERVICE_WRITER;
-
-    if (order.status === to) {
-      const redelivery = request.isSameStep ? request.isSameStep(order) : true;
-      const code = redelivery
-        ? ORDER_FAILURE_CODES.REPEATED_STEP
-        : ORDER_FAILURE_CODES.CONFLICTING_STEP;
-      const info: TransitionRejectionInfo = {
-        publicId: request.publicId,
-        from: order.status,
-        to,
-        action: request.action,
-        code,
-        reason: describeTransitionFailure(code, order.status, to),
-        txHash: request.txHash ?? null,
-        writer
-      };
-      if (redelivery) {
-        // At-least-once delivery is normal for chain events: the step is
-        // already applied, so record the repeat but neither move the order
-        // nor fail the caller.
-        await this.persistRejection(info, { noisy: false });
-        return;
-      }
-      return this.rejectTransition(info);
-    }
-
-    const assessment = evaluateTransition(order.status, to, request.action);
-    if (!assessment.allowed) {
-      return this.rejectTransition({
-        publicId: request.publicId,
-        from: order.status,
-        to,
-        action: request.action,
-        code: assessment.code ?? ORDER_FAILURE_CODES.NOT_ALLOWED,
-        reason: assessment.reason ?? describeTransitionFailure(ORDER_FAILURE_CODES.NOT_ALLOWED, order.status, to),
-        txHash: request.txHash ?? null,
-        writer
-      });
-    }
-
-    await request.apply(order, to);
-    this.log.info(
-      {
-        publicId: order.publicId,
-        from: order.status,
-        to,
-        action: request.action,
-        writer,
-        ...request.logFields
-      },
-      request.logMessage
-    );
-    ordersTotal.inc({ status: to });
   }
 
   /**

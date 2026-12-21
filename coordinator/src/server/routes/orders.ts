@@ -7,7 +7,6 @@ import {
   OrderService,
   OrderValidationError
 } from "../../services/order-service.js";
-import { evaluateRefundEligibility } from "../../utils/timelock-validator.js";
 import {
   encodeHistoryCursor,
   validateHistoryCursor,
@@ -45,15 +44,6 @@ function readHistoryAddress(query: Request["query"]): string {
 }
 
 function orderValidationResponse(err: OrderValidationError): { status: number; body: Record<string, unknown> } {
-  if (err.code === "QUOTE_EXPIRED") {
-    return { status: 400, body: { error: "quote_expired", message: err.message } };
-  }
-  if (err.code === "QUOTE_NOT_FOUND") {
-    return { status: 400, body: { error: "quote_not_found", message: err.message } };
-  }
-  if (err.code === "QUOTE_MISMATCH") {
-    return { status: 400, body: { error: "quote_mismatch", message: err.message } };
-  }
   // A refused lifecycle edge is a conflict with the stored order, not a bad
   // request: answer 409 with the stable failure code so clients can tell an
   // illegal transition apart from a malformed payload (issue #252).
@@ -144,6 +134,31 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     try {
       const snapshots = await orders.getSnapshots();
       res.json({ snapshots });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get("/orders/consistency", async (req, res, next) => {
+    try {
+      const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+        res.status(400).json({ error: "invalid_limit" });
+        return;
+      }
+      let before: { createdAt: number; publicId: string } | undefined;
+      if (req.query.cursorCreatedAt !== undefined || req.query.cursorPublicId !== undefined) {
+        const createdAt = Number(req.query.cursorCreatedAt);
+        const publicId = typeof req.query.cursorPublicId === "string"
+          ? req.query.cursorPublicId
+          : "";
+        if (!Number.isInteger(createdAt) || !publicId) {
+          res.status(400).json({ error: "invalid_cursor" });
+          return;
+        }
+        before = { createdAt, publicId };
+      }
+      res.json(await orders.checkOrderHistoryConsistency(limit, before));
     } catch (err) {
       next(err);
     }

@@ -38,9 +38,41 @@ export interface EventQuery {
   };
   limit?: number;
   offset?: number;
+  /** Opt-in keyset cursor. String cursors are opaque and are recommended. */
+  cursor?: string | EventHistoryCursor | null;
+  /** Explicit opt-in for cursor mode on the first page (cursor may be omitted). */
+  cursorMode?: boolean;
   sortBy?: 'timestamp' | 'eventType' | 'orderHash';
   sortOrder?: 'asc' | 'desc';
   includeMetadata?: boolean;
+}
+
+export interface EventHistoryCursor {
+  timestamp: number;
+  eventId: string;
+  filters: string;
+}
+
+export type EventHistoryCursorRejection =
+  | 'malformed'
+  | 'unsupported_version'
+  | 'filter_mismatch';
+
+export type EventHistoryCursorOutcome =
+  | { ok: true }
+  | { ok: false; reason: EventHistoryCursorRejection; message: string };
+
+export interface EventHistoryPage {
+  events: EventMessage[];
+  pagination: {
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+  };
+  /** Present and typed for opt-in cursor queries; offset queries remain unchanged. */
+  cursorOutcome?: EventHistoryCursorOutcome;
 }
 
 // Event statistics
@@ -82,6 +114,89 @@ export interface EventReplayConfig {
   playbackSpeed: number; // 1.0 = real time, 2.0 = 2x speed
   autoReplay: boolean;
   callback: (event: EventMessage) => void;
+}
+
+const EVENT_CURSOR_VERSION = 1;
+
+function normalizeFilterValue(values: readonly (string | number)[] | undefined): (string | number)[] {
+  if (!values) return [];
+  return [...new Set(values.map(value => typeof value === 'number' ? value : value.trim()))]
+    .sort((a, b) => String(a).localeCompare(String(b)));
+}
+
+/** A stable, canonical description of every filter that affects a stream page. */
+export function normalizeEventFilters(query: EventQuery): string {
+  return JSON.stringify({
+    eventTypes: normalizeFilterValue(query.eventTypes as unknown as (string | number)[]),
+    orderHashes: normalizeFilterValue(query.orderHashes),
+    resolvers: normalizeFilterValue(query.resolvers),
+    chainIds: normalizeFilterValue(query.chainIds),
+    timeRange: query.timeRange
+      ? [Math.trunc(query.timeRange.start), Math.trunc(query.timeRange.end)]
+      : null
+  });
+}
+
+export function encodeEventHistoryCursor(
+  timestamp: number,
+  eventId: string,
+  query: EventQuery
+): string {
+  const payload = {
+    v: EVENT_CURSOR_VERSION,
+    t: Math.trunc(timestamp),
+    e: eventId,
+    f: normalizeEventFilters(query)
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+export function decodeEventHistoryCursor(raw: unknown): EventHistoryCursor | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (parsed.v !== EVENT_CURSOR_VERSION) return null;
+    if (typeof parsed.t !== 'number' || !Number.isInteger(parsed.t)) return null;
+    if (typeof parsed.e !== 'string' || parsed.e.length === 0) return null;
+    if (typeof parsed.f !== 'string') return null;
+    return { timestamp: parsed.t, eventId: parsed.e, filters: parsed.f };
+  } catch {
+    return null;
+  }
+}
+
+export function validateEventHistoryCursor(
+  raw: unknown,
+  query: EventQuery
+): { ok: true; cursor: EventHistoryCursor } | { ok: false; reason: EventHistoryCursorRejection; message: string } {
+  if (typeof raw === 'object' && raw !== null) {
+    const candidate = raw as Partial<EventHistoryCursor>;
+    if (!Number.isInteger(candidate.timestamp) || typeof candidate.eventId !== 'string' ||
+        typeof candidate.filters !== 'string') {
+      return { ok: false, reason: 'malformed', message: 'Cursor is malformed' };
+    }
+  }
+
+  const cursor = typeof raw === 'object' && raw !== null
+    ? raw as EventHistoryCursor
+    : decodeEventHistoryCursor(raw);
+  if (!cursor) {
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
+        if (parsed && parsed.v !== EVENT_CURSOR_VERSION) {
+          return { ok: false, reason: 'unsupported_version', message: 'Cursor version is not supported' };
+        }
+      } catch {
+        // malformed is handled below
+      }
+    }
+    return { ok: false, reason: 'malformed', message: 'Cursor is malformed' };
+  }
+  if (cursor.filters !== normalizeEventFilters(query)) {
+    return { ok: false, reason: 'filter_mismatch', message: 'Cursor filters do not match this query' };
+  }
+  return { ok: true, cursor };
 }
 
 export class EventHistoryManager {
@@ -141,43 +256,67 @@ export class EventHistoryManager {
   /**
    * Query events with filtering and pagination
    */
-  queryEvents(query: EventQuery): {
-    events: EventMessage[];
-    pagination: {
-      total: number;
-      limit: number;
-      offset: number;
-      hasMore: boolean;
-    };
-  } {
-    let events: EventMessage[] = [];
+  queryEvents(query: EventQuery): EventHistoryPage {
+    const limit = query.limit || 100;
+    const offset = query.offset || 0;
+    const cursorMode = query.cursorMode === true ||
+      (query.cursor !== undefined && query.cursor !== null);
 
-    // Use index for efficient querying if possible
-    if (this.config.indexingEnabled) {
-      events = this.queryFromIndex(query);
-    } else {
-      events = this.queryFromMemory(query);
+    let cursorValidation: EventHistoryCursorOutcome | undefined;
+    let cursor: EventHistoryCursor | undefined;
+    if (cursorMode && query.cursor !== undefined && query.cursor !== null) {
+      cursorValidation = validateEventHistoryCursor(query.cursor, query);
+      if (!cursorValidation.ok) {
+        return {
+          events: [],
+          pagination: { total: 0, limit, offset, hasMore: false, nextCursor: null },
+          cursorOutcome: cursorValidation
+        };
+      }
+      cursor = cursorValidation.cursor;
     }
 
-    // Apply additional filters
-    events = this.applyFilters(events, query);
+    // The indexed candidate and in-memory scan must finish through the same
+    // filter/sort implementation, so enabled and disabled indexing stay equal.
+    const candidates = this.config.indexingEnabled
+      ? this.queryFromIndex(query)
+      : this.queryFromMemory(query);
+    let events = this.applyFilters(candidates, query);
+    const sortOrder = query.sortOrder || 'desc';
+    events = this.sortEvents(events, query.sortBy || 'timestamp', sortOrder);
 
-    // Sort events
-    events = this.sortEvents(events, query.sortBy || 'timestamp', query.sortOrder || 'desc');
+    if (cursor) {
+      events = events.filter(event =>
+        event.timestamp < cursor!.timestamp ||
+        (event.timestamp === cursor!.timestamp && event.eventId < cursor!.eventId)
+      );
+    }
 
-    // Apply pagination
-    const offset = query.offset || 0;
-    const limit = query.limit || 100;
-    const paginatedEvents = events.slice(offset, offset + limit);
+    // Fetch limit + 1 so hasMore and nextCursor describe the actual stream.
+    const paginatedEvents = cursorMode
+      ? events.slice(0, limit + 1)
+      : events.slice(offset, offset + limit);
+    const hasMore = cursorMode
+      ? paginatedEvents.length > limit
+      : offset + limit < events.length;
+    const page = hasMore && cursorMode
+      ? paginatedEvents.slice(0, limit)
+      : paginatedEvents;
+    const last = page[page.length - 1];
+    const nextCursor = cursorMode && hasMore && last
+      ? encodeEventHistoryCursor(last.timestamp, last.eventId, query)
+      : null;
 
     return {
-      events: paginatedEvents,
+      events: page,
       pagination: {
         total: events.length,
         limit,
-        offset,
-        hasMore: offset + limit < events.length
-      }
+        offset: cursorMode ? 0 : offset,
+        hasMore,
+        nextCursor
+      },
+      cursorOutcome: cursorValidation
     };
   }
 
@@ -469,6 +608,11 @@ export class EventHistoryManager {
 
   private queryFromIndex(query: EventQuery): EventMessage[] {
     let events: EventMessage[] = [];
+    const hasFilter =
+      (query.orderHashes?.length ?? 0) > 0 ||
+      (query.eventTypes?.length ?? 0) > 0 ||
+      (query.resolvers?.length ?? 0) > 0 ||
+      (query.chainIds?.length ?? 0) > 0;
 
     // Use most selective index first
     if (query.orderHashes && query.orderHashes.length > 0) {
@@ -499,12 +643,9 @@ export class EventHistoryManager {
       events = events.length === 0 ? chainEvents : events.filter(e => chainEvents.includes(e));
     }
 
-    // If no specific filters, return all events
-    if (events.length === 0) {
-      events = this.memoryEvents;
-    }
-
-    return events;
+    if (!hasFilter) return [...this.memoryEvents];
+    // Candidate deduplication. Filters are then enforced by applyFilters.
+    return [...new Map(events.map(event => [event.eventId, event])).values()];
   }
 
   private queryFromMemory(query: EventQuery): EventMessage[] {
@@ -514,18 +655,18 @@ export class EventHistoryManager {
         return false;
       }
       
-      if (query.orderHashes && event.metadata.orderHash && 
-          !query.orderHashes.includes(event.metadata.orderHash)) {
+      if (query.orderHashes &&
+          (!event.metadata.orderHash || !query.orderHashes.includes(event.metadata.orderHash))) {
+        return false;
+      }
+
+      if (query.resolvers &&
+          (!event.metadata.resolver || !query.resolvers.includes(event.metadata.resolver))) {
         return false;
       }
       
-      if (query.resolvers && event.metadata.resolver && 
-          !query.resolvers.includes(event.metadata.resolver)) {
-        return false;
-      }
-      
-      if (query.chainIds && event.metadata.chainId && 
-          !query.chainIds.includes(event.metadata.chainId)) {
+      if (query.chainIds &&
+          (event.metadata.chainId === undefined || !query.chainIds.includes(event.metadata.chainId))) {
         return false;
       }
       
@@ -539,8 +680,19 @@ export class EventHistoryManager {
   }
 
   private applyFilters(events: EventMessage[], query: EventQuery): EventMessage[] {
-    // Additional filtering if needed
-    return events;
+    return events.filter(event => {
+      if (query.eventTypes && query.eventTypes.length > 0 &&
+          !query.eventTypes.includes(event.eventType)) return false;
+      if (query.orderHashes && query.orderHashes.length > 0 &&
+          (!event.metadata.orderHash || !query.orderHashes.includes(event.metadata.orderHash))) return false;
+      if (query.resolvers && query.resolvers.length > 0 &&
+          (!event.metadata.resolver || !query.resolvers.includes(event.metadata.resolver))) return false;
+      if (query.chainIds && query.chainIds.length > 0 &&
+          (event.metadata.chainId === undefined || !query.chainIds.includes(event.metadata.chainId))) return false;
+      if (query.timeRange &&
+          (event.timestamp < query.timeRange.start || event.timestamp > query.timeRange.end)) return false;
+      return true;
+    });
   }
 
   private sortEvents(events: EventMessage[], sortBy: string, sortOrder: 'asc' | 'desc'): EventMessage[] {
@@ -567,7 +719,12 @@ export class EventHistoryManager {
       }
 
       const comparison = aValue < bValue ? -1 : aValue > bValue ? 1 : 0;
-      return sortOrder === 'asc' ? comparison : -comparison;
+      if (comparison !== 0) return sortOrder === 'asc' ? comparison : -comparison;
+      if (sortBy === 'timestamp') {
+        const idComparison = a.eventId.localeCompare(b.eventId);
+        return sortOrder === 'asc' ? idComparison : -idComparison;
+      }
+      return 0;
     });
   }
 
