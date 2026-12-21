@@ -581,4 +581,18 @@ export class ProgressiveFillManager extends EventEmitter {
   }
 }
 
-export default ProgressiveFillManager; 
+export default ProgressiveFillManager;
+
+export {
+  buildOrderPartialFillProgressReport,
+  buildPartialFillProgressReports,
+  type BuildPartialFillReportOptions,
+  type PartialFillAttemptStatus,
+  type PartialFillConflict,
+  type PartialFillConflictCode,
+  type PartialFillDuplicate,
+  type PartialFillStatusCounts,
+  type PublicFillAttemptView,
+  type PublicFragmentProgressView,
+  type PublicPartialFillProgressReport
+} from './partial-fill-report.js';
