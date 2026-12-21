@@ -22,6 +22,8 @@
  * No RPC calls are made here. All inputs come from coordinator API fields.
  */
 
+import { fetchOrderById, type RecoveredOrder } from './orderRecovery';
+
 export type FreshnessLabel =
   | 'fresh'
   | 'pending'
@@ -152,6 +154,25 @@ export function classifyOrderFreshness(input: OrderFreshnessInput): FreshnessRes
     label: 'stale',
     hint: 'This order has been pending for a while. Try refreshing, or contact support if you need help.',
   };
+}
+
+export function isOrderStale(order: RecoveredOrder, nowMs = Date.now()): boolean {
+  const updatedAt =
+    order.updatedAt < 1_000_000_000_000 ? order.updatedAt * 1_000 : order.updatedAt;
+  return classifyOrderFreshness({
+    status: order.status,
+    updatedAt,
+    nowMs,
+    timelockUnixSeconds: order.src.timelock ?? undefined,
+  }).label === 'stale';
+}
+
+export async function checkOrderFreshness(
+  orderId: string,
+): Promise<{ order: RecoveredOrder; isStale: boolean }> {
+  const order = await fetchOrderById(orderId);
+  if (!order) throw new Error(`Coordinator order "${orderId}" was not found`);
+  return { order, isStale: isOrderStale(order) };
 }
 
 // ─── Internal helpers ────────────────────────────────────────────────────────

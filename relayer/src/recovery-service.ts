@@ -68,7 +68,11 @@ export interface TxStatusProvider {
    * @param txHash   The hash that was broadcast, stored in `record.result`.
    * @param chain    The target chain, e.g. `'ethereum'` or `'stellar'`.
    */
-  getTxStatus(txHash: string, chain: string): Promise<TxStatus>;
+  getTxStatus(
+    txHash: string,
+    chain: string,
+    record?: SubmissionRecord
+  ): Promise<TxStatus>;
 }
 
 /** Thrown by `RecoveryService.start()` when the tracker holds rows for a
@@ -224,7 +228,7 @@ export class RecoveryService {
 
     const rows = this.tracker
       .list()
-      .filter((r) => r.status === 'in_flight' || r.status === 'failed');
+      .filter((r) => r.status === 'in_flight' || r.status === 'pending' || r.status === 'failed');
 
     if (rows.length === 0) return report;
 
@@ -290,7 +294,7 @@ export class RecoveryService {
     record: SubmissionRecord,
     report: RecoveryReport
   ): Promise<void> {
-    const txHash = extractTxHash(record.result);
+    const txHash = record.txHash ?? extractTxHash(record.result);
 
     // If there is no tx hash yet (e.g. the record was created but the
     // executor never ran a single attempt), treat as unknown.
@@ -302,7 +306,7 @@ export class RecoveryService {
       return;
     }
 
-    const status = await this.provider.getTxStatus(txHash, record.action.chain);
+    const status = await this.provider.getTxStatus(txHash, record.action.chain, record);
 
     switch (status.kind) {
       case 'confirmed': {
@@ -320,12 +324,14 @@ export class RecoveryService {
           `recovery-service: row ${record.key} confirmed on-chain — patching to succeeded`
         );
         // Forget the old record so submit() can create a fresh one.
-        this.tracker.forget(record.key);
+        this.tracker.forget(record.key, { force: true });
         // Re-submit with an executor that immediately resolves with the
         // original result so the duplicate gate is armed.
-        await this.tracker.submit(record.action, () =>
-          Promise.resolve(record.result)
-        );
+        await this.tracker.submit(record.action, () => ({
+          txHash,
+          network: record.network ?? record.action.network,
+          broadcast: async () => record.result,
+        }));
         report.alreadyConfirmed.push(record.key);
         break;
       }
@@ -338,7 +344,7 @@ export class RecoveryService {
         this.log(
           `recovery-service: row ${record.key} expired — forgetting for replacement`
         );
-        this.tracker.forget(record.key);
+        this.tracker.forget(record.key, { force: true });
         report.replaced.push(record.key);
         break;
       }

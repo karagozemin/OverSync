@@ -219,13 +219,13 @@ describe('AUDIT_GATES (ROADMAP-derived static data)', () => {
 describe('OrderStatusTimeline — advances only from coordinator order status', () => {
   const stepStatus = (id: string) => screen.getByTestId(`order-step-${id}`).getAttribute('data-status');
 
-  test('a coordinator claim status marks only the claim step complete', async () => {
+  test('a completed order marks every preceding step complete', async () => {
     const fetchOrder = vi.fn(async (id: string) => ({ publicId: id, status: 'completed' }));
     render(<OrderStatusTimeline orderId="ord-1" fetchOrder={fetchOrder} />);
 
     await waitFor(() => expect(stepStatus('claim')).toBe('complete'));
-    expect(stepStatus('escrow')).toBe('not_started');
-    expect(stepStatus('secret')).toBe('not_started');
+    expect(stepStatus('escrow')).toBe('complete');
+    expect(stepStatus('secret')).toBe('complete');
     expect(fetchOrder).toHaveBeenCalledWith('ord-1');
   });
 

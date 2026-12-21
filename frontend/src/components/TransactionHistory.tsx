@@ -21,6 +21,7 @@ import {
   isRealHash,
   isRealTransaction,
   mapCoordinatorOrderToTransaction,
+  mergeTransactions,
   type Transaction,
 } from '../lib/orderRecovery';
 
@@ -146,9 +147,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       const base = seedFromCache
         ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote).sort(
-        (a, b) => b.timestamp - a.timestamp
-      );
+      const merged = mergeTransactions(base, remote);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
       } catch (err) {

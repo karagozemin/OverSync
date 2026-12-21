@@ -89,13 +89,15 @@ describe("createSorobanRpcClient", () => {
     expect(sent.params.pagination).toEqual({ limit: 100 });
   });
 
-  it("surfaces a JSON-RPC error envelope", async () => {
+  it("surfaces the JSON-RPC error code without forwarding the remote message", async () => {
     const { fetchImpl } = fakeFetch(
       JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32600, message: "invalid request" } })
     );
     const client = createSorobanRpcClient(RPC_URL, { fetchImpl });
 
-    await expect(client.getLatestLedger()).rejects.toThrow(/-32600.*invalid request/);
+    const request = client.getLatestLedger();
+    await expect(request).rejects.toThrow(/-32600/);
+    await expect(request).rejects.not.toThrow(/invalid request/);
   });
 
   it("refuses a plain-http endpoint unless explicitly allowed", () => {

@@ -30,8 +30,9 @@ import {
 
 /** Build a RelayAction with sane defaults, optionally overriding fields. */
 const makeAction = (overrides: Partial<RelayAction> = {}): RelayAction => ({
-  kind: 'eth->xlm',
   orderId: 'order_abc',
+  side: 'eth_to_xlm',
+  action: 'claim',
   chain: 'stellar',
   destination: 'GUSER…',
   amount: '10.0000000',
@@ -63,11 +64,13 @@ async function seedInFlight(
   txHash: string
 ): Promise<{ release: () => void }> {
   let _release!: (v: { hash: string }) => void;
-  tracker.submit(action, () => new Promise<{ hash: string }>((r) => (_release = r)));
-  await Promise.resolve(); // let the first attempt register
-  // Stamp the result so extractTxHash can find it
-  const record = tracker.getRecord(action) as any;
-  if (record) record.result = { hash: txHash };
+  void tracker.submit(action, () => ({
+    txHash,
+    broadcast: () => new Promise<{ hash: string }>((resolve) => (_release = resolve)),
+  })).catch(() => undefined);
+  for (let attempt = 0; attempt < 8 && !_release; attempt++) {
+    await Promise.resolve();
+  }
   return { release: () => _release({ hash: txHash }) };
 }
 
@@ -79,7 +82,10 @@ async function seedSucceeded(
   action: RelayAction,
   txHash: string
 ): Promise<void> {
-  await tracker.submit(action, () => Promise.resolve({ hash: txHash }));
+  await tracker.submit(action, () => ({
+    txHash,
+    broadcast: async () => ({ hash: txHash }),
+  }));
 }
 
 /**
@@ -92,15 +98,17 @@ async function seedFailed(
   txHash: string
 ): Promise<void> {
   const t = new RelaySubmissionTracker({ maxAttempts: 1, sleep: noSleep });
-  // We use a fresh tracker to exhaust the budget, then copy the record.
-  await t.submit(action, () => Promise.reject(new Error('rpc error'))).catch(() => undefined);
+  await t.submit(action, () => ({
+    txHash,
+    broadcast: async () => ({ hash: txHash }),
+  }));
   const src = t.getRecord(action) as any;
   if (!src) return;
-  // Manually inject into the target tracker via forget+re-inject trick:
-  // Simply exhaust the real tracker's budget too.
   const tgt = tracker as any;
-  // Directly insert into the internal map (same shape as SubmissionRecord)
+  src.status = 'failed';
+  src.lastError = 'seeded terminal failure';
   src.result = { hash: txHash };
+  src.txHash = txHash;
   tgt.records.set(src.key, src);
 }
 
@@ -181,7 +189,7 @@ describe('Confirmed hash — not replaced', () => {
 
     const report = await svc.recoverPendingRows();
 
-    expect(report.alreadyConfirmed).toContain(tracker.fingerprint(action));
+    expect(report.alreadyConfirmed).toContain(tracker.key(action));
     expect(report.replaced).toHaveLength(0);
 
     // The record should now be succeeded
@@ -217,11 +225,11 @@ describe('Confirmed hash — not replaced', () => {
 
     const report = await svc.recoverPendingRows();
 
-    expect(report.stillPending).toContain(tracker.fingerprint(action));
+    expect(report.stillPending).toContain(tracker.key(action));
     expect(report.replaced).toHaveLength(0);
 
-    // Record must still be in_flight — the duplicate gate remains armed
-    expect(tracker.getRecord(action)?.status).toBe('in_flight');
+    // The pending hash remains tracked — the duplicate gate stays armed.
+    expect(tracker.getRecord(action)?.status).toBe('pending');
 
     release();
   });
@@ -242,7 +250,10 @@ describe('Confirmed hash — not replaced', () => {
     // Record is now succeeded — a second submit must return already_handled
     const secondAttempt = await tracker.submit(action, () => {
       executorCallCount.n++;
-      return Promise.resolve({ hash: '0xsecond' });
+      return {
+        txHash: '0xsecond',
+        broadcast: async () => ({ hash: '0xsecond' }),
+      };
     });
 
     expect(secondAttempt.status).toBe('already_handled');
@@ -266,7 +277,7 @@ describe('Expired hash — replaced exactly once', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.replaced).toContain(tracker.fingerprint(action));
+    expect(report.replaced).toContain(tracker.key(action));
     expect(report.alreadyConfirmed).toHaveLength(0);
 
     // Record should be gone so a fresh submit is possible
@@ -283,7 +294,10 @@ describe('Expired hash — replaced exactly once', () => {
     await svc.recoverPendingRows();
 
     // A replacement is now possible
-    const replacementExecutor = vi.fn().mockResolvedValue({ hash: '0xnewtx' });
+    const replacementExecutor = vi.fn(() => ({
+      txHash: '0xnewtx',
+      broadcast: async () => ({ hash: '0xnewtx' }),
+    }));
     const outcome = await tracker.submit(action, replacementExecutor);
 
     expect(replacementExecutor).toHaveBeenCalledTimes(1);
@@ -291,7 +305,10 @@ describe('Expired hash — replaced exactly once', () => {
     expect(outcome.result).toEqual({ hash: '0xnewtx' });
 
     // A SECOND call for the same action must NOT re-run the executor
-    const secondExecutor = vi.fn().mockResolvedValue({ hash: '0xthirdtx' });
+    const secondExecutor = vi.fn(() => ({
+      txHash: '0xthirdtx',
+      broadcast: async () => ({ hash: '0xthirdtx' }),
+    }));
     const second = await tracker.submit(action, secondExecutor);
     expect(secondExecutor).toHaveBeenCalledTimes(0);
     expect(second.status).toBe('already_handled');
@@ -310,7 +327,10 @@ describe('Expired hash — replaced exactly once', () => {
     expect(report1.replaced).toHaveLength(1);
 
     // After a replacement submission the record is succeeded
-    await tracker.submit(action, () => Promise.resolve({ hash: '0xreplacement' }));
+    await tracker.submit(action, () => ({
+      txHash: '0xreplacement',
+      broadcast: async () => ({ hash: '0xreplacement' }),
+    }));
 
     // Second recovery cycle: the record is now succeeded → not polled
     const report2 = await svc.recoverPendingRows();
@@ -330,7 +350,7 @@ describe('Expired hash — replaced exactly once', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
 
     const report = await svc.recoverPendingRows();
-    expect(report.replaced).toContain(tracker.fingerprint(action));
+    expect(report.replaced).toContain(tracker.key(action));
 
     // The dangling in-flight promise resolves after forget; clean up.
     release();
@@ -404,7 +424,7 @@ describe('Unknown status and missing tx hash', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.unknown).toContain(tracker.fingerprint(action));
+    expect(report.unknown).toContain(tracker.key(action));
     expect(tracker.getRecord(action)).toBeDefined(); // not forgotten
   });
 
@@ -419,7 +439,7 @@ describe('Unknown status and missing tx hash', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.unknown).toContain(tracker.fingerprint(action));
+    expect(report.unknown).toContain(tracker.key(action));
     // Provider should NOT have been called because there was nothing to query
     expect(provider.impl).not.toHaveBeenCalled();
   });
@@ -457,14 +477,14 @@ describe('Multiple pending rows', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.alreadyConfirmed).toContain(tracker.fingerprint(aConfirmed));
-    expect(report.replaced).toContain(tracker.fingerprint(aExpired));
-    expect(report.stillPending).toContain(tracker.fingerprint(aPending));
+    expect(report.alreadyConfirmed).toContain(tracker.key(aConfirmed));
+    expect(report.replaced).toContain(tracker.key(aExpired));
+    expect(report.stillPending).toContain(tracker.key(aPending));
 
-    // Confirmed → succeeded; expired → gone; pending → still in_flight
+    // Confirmed → succeeded; expired → gone; pending → remains tracked
     expect(tracker.getRecord(aConfirmed)?.status).toBe('succeeded');
     expect(tracker.getRecord(aExpired)).toBeUndefined();
-    expect(tracker.getRecord(aPending)?.status).toBe('in_flight');
+    expect(tracker.getRecord(aPending)?.status).toBe('pending');
 
     relConf();
     relPend();

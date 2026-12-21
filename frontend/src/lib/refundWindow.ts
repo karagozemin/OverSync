@@ -21,7 +21,7 @@ export interface RefundWindowTx {
    * Source-chain timelock in unix seconds. Null/undefined when the row does
    * not carry a timelock (incomplete data → unknown window).
    */
-  timelockUnixSeconds: number | null | undefined;
+  timelockUnixSeconds?: number | null;
 }
 
 /** One history row placed into a refund window. */

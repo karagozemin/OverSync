@@ -46,16 +46,18 @@ export interface AdaptivePollHandle {
 }
 
 /** Scheduler primitives the poll loop uses to schedule re-checks. */
+type SchedulerTimer = ReturnType<typeof setTimeout> | number;
+
 export interface Scheduler {
-  setTimeout(callback: () => void, delayMs: number): ReturnType<typeof setTimeout>;
-  clearTimeout(timer: ReturnType<typeof setTimeout>): void;
+  setTimeout(callback: () => void, delayMs: number): SchedulerTimer;
+  clearTimeout(timer: SchedulerTimer): void;
   now(): number;
 }
 
 function createSystemScheduler(): Scheduler {
   return {
     setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
-    clearTimeout: (timer) => clearTimeout(timer),
+    clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
     now: () => Date.now()
   };
 }
@@ -87,6 +89,7 @@ export function createVirtualScheduler(startMs = 0): VirtualScheduler {
       return id;
     },
     clearTimeout(id) {
+      if (typeof id !== 'number') return;
       const index = timers.findIndex((t) => t.id === id);
       if (index !== -1) timers.splice(index, 1);
     },
@@ -165,7 +168,7 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
     scheduler = createSystemScheduler()
   } = options;
   let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  let timer: SchedulerTimer | null = null;
   let running = false;
 
   const schedule = (delayMs: number) => {

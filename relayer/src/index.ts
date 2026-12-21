@@ -183,12 +183,7 @@ import ClientSubscriptionManager from './client-subscriptions.js';
 
 
 // Phase 5: Recovery System imports
-import RecoveryService, {
-  RecoveryConfig,
-  RecoveryType,
-  RecoveryStatus,
-  type RecoverySubmitter,
-} from './recovery-service.js';
+import { RecoveryService } from './recovery-service.js';
 
 // Stellar SDK will be imported dynamically when needed
 
@@ -554,13 +549,15 @@ async function getEthereumProvider(network?: string) {
   return new ethers.JsonRpcProvider(url);
 }
 
+const relayConfirmer = createRelayConfirmer({ getStellarServer, getEthereumProvider });
+
 export const relaySubmissionTracker = new RelaySubmissionTracker({
   maxAttempts: RELAYER_CONFIG.retryAttempts,
   retryDelayMs: RELAYER_CONFIG.retryDelay,
   pollIntervalMs: Math.max(2_000, Math.floor(RELAYER_CONFIG.retryDelay / 2)),
   timeoutMs: RELAYER_CONFIG.rpcTimeoutMs,
   backoff: true,
-  confirm: createRelayConfirmer({ getStellarServer, getEthereumProvider }),
+  confirm: relayConfirmer,
   store: createSubmissionStore(),
   isRetryable: (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
@@ -569,38 +566,31 @@ export const relaySubmissionTracker = new RelaySubmissionTracker({
   logger: console,
 });
 
-/**
- * Build a submitter for the recovery service.
- *
- * The recovery service's on-chain execution is still a dry run
- * (`recovery-service.ts` logs and resolves), so there is no transaction to
- * stage and no hash to record — writing a synthetic hash would occupy the
- * order's single-flight slot with a value no node will ever know about and
- * would block the real refund for that order.
- *
- * It still goes through the tracker's order lock as a gate: if a claim or a
- * refund is already live or settled for the order, recovery yields with
- * `RelayOrderBusyError` instead of racing it. When recovery gains real
- * execution, this must become a staged submission
- * (`stageStellarTransaction` / `stageEthereumTransaction`) so the hash is
- * recorded before the broadcast.
- */
-function createRecoverySubmitter(): RecoverySubmitter {
-  return async ({ orderId, side, action, chain, reason, execute }) => {
-    const recoveryAction: RelayAction = {
-      orderId,
-      side,
-      action,
-      chain,
-      extra: { source: 'recovery-service', reason },
-    };
-    const blocking = relaySubmissionTracker.getBlockingRecord(recoveryAction);
-    if (blocking) {
-      throw new RelayOrderBusyError(recoveryAction, blocking);
-    }
-    return execute();
-  };
-}
+const recoveryService = new RecoveryService(
+  relaySubmissionTracker,
+  {
+    async getTxStatus(txHash, chain, record) {
+      if (!record) return { kind: 'unknown' };
+      const confirmation = await relayConfirmer({
+        key: record.key,
+        orderKey: record.orderKey,
+        txHash,
+        chain,
+        network: record.network ?? record.action.network,
+        orderId: record.action.orderId,
+        side: record.action.side,
+        action: record.action.action,
+        attempt: record.attempts,
+        maxAttempts: record.maxAttempts,
+      });
+      if (confirmation.state === 'succeeded') return { kind: 'confirmed' };
+      if (confirmation.state === 'failed') return { kind: 'expired' };
+      if (confirmation.state === 'pending') return { kind: 'pending' };
+      return { kind: 'unknown' };
+    },
+  },
+  { expectedChains: ['ethereum', 'stellar'], pollingIntervalMs: 30_000, logger: console },
+);
 
 /**
  * The refund watchdog handle, kept at module scope so `gracefulShutdown` can
@@ -632,6 +622,7 @@ async function initializeRelayer() {
   
   // Validate configuration
   validateConfig();
+  await recoveryService.start();
   
   // Display configuration
   console.log(`🌐 Environment: ${RELAYER_CONFIG.nodeEnv}`);
@@ -1908,7 +1899,12 @@ async function initializeRelayer() {
               amount: xlmAmount,
             },
             relaySubmissionTracker,
-            () => server.submitTransaction(transaction)
+            () =>
+              stageStellarTransaction({
+                server,
+                transaction,
+                network: dynamicNetwork,
+              })
           );
           payoutResult = submission.result;
           payoutTxHash = submission.txHash ?? payoutResult?.hash;
@@ -3382,31 +3378,7 @@ console.log('✅ Phase 4: Event System initialized');
 
 // ===== PHASE 5: RECOVERY SYSTEM INITIALIZATION =====
 
-// Initialize recovery configuration
-const recoveryConfig: RecoveryConfig = {
-  monitoringInterval: 30000, // 30 seconds
-  autoRefundEnabled: true,
-  emergencyEnabled: true,
-  maxRetries: 3,
-  retryDelay: 60000, // 1 minute
-  gracePeriod: 300 // 5 minutes after timelock
-};
-
-// Initialize recovery service. Every on-chain step it wants to take is routed
-// through the shared submission tracker, so a recovery can never race a claim
-// or a watchdog refund for the same order.
-const recoveryService = new RecoveryService(ordersService, eventManager, recoveryConfig, createRecoverySubmitter());
-
-// Connect recovery service to event system
-recoveryService.on('recoveryCompleted', (event) => {
-  console.log(`✅ Recovery completed: ${event.recoveryId}`);
-});
-
-recoveryService.on('recoveryFailed', (event) => {
-  console.log(`❌ Recovery failed: ${event.recoveryId} - ${event.error}`);
-});
-
-console.log('✅ Phase 5: Recovery System initialized');
+console.log('✅ Phase 5: Tracker recovery service initialized');
 
 // ===== PHASE 4: EVENT SYSTEM ENDPOINTS =====
 

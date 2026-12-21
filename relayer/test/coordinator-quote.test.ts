@@ -17,8 +17,9 @@ const quote = (validUntil: number): QuoteResponse => ({
 } as QuoteResponse);
 
 const action: RelayAction = {
-  kind: 'eth->xlm',
   orderId: 'order-1',
+  side: 'eth_to_xlm',
+  action: 'claim',
   chain: 'stellar',
   amount: '1000',
 };
@@ -48,7 +49,10 @@ describe('QuoterService coordinator quote gate', () => {
     vi.stubGlobal('fetch', fetchStub);
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn().mockResolvedValue({ hash: 'tx-1' });
+    const executor = vi.fn(() => ({
+      txHash: 'tx-1',
+      broadcast: async () => ({ hash: 'tx-1' }),
+    }));
 
     const first = await service.submitIfCoordinatorQuoteMatches(
       quote(expiresAt), 'coord-quote-1', action, tracker, executor

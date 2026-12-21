@@ -1,70 +1,85 @@
 import React from 'react';
 import { useDeploymentContext } from '../context/DeploymentContext';
-import { NetworkConfig } from '../config/networks';
+import { ETHEREUM_NETWORKS } from '../config/networks';
+import {
+  diffDeploymentRecords,
+  getDeploymentRecord,
+  type DeploymentRecord,
+} from '../config/deployment';
 
-interface DiligenceSnapshotProps {
-  selfCheckRecord: {
-    registryAddress: string;
-    escrowAddress: string;
-    networkId: string;
-    bytecodeHashes: Record<string, string>;
-  };
+interface LegacyDeploymentRecord {
+  registryAddress: string;
+  escrowAddress: string;
+  networkId: string;
+  bytecodeHashes: Record<string, string>;
 }
 
-export const DiligenceSnapshot: React.FC<DiligenceSnapshotProps> = ({ selfCheckRecord }) => {
-  const { deploymentRecord } = useDeploymentContext();
+interface DiligenceSnapshotProps {
+  record?: DeploymentRecord;
+  selfCheckRecord?: DeploymentRecord | LegacyDeploymentRecord;
+}
 
-  if (!deploymentRecord) {
-    return <div className="dil-snapshot">No deployment record available</div>;
-  }
+function isSharedRecord(
+  record: DeploymentRecord | LegacyDeploymentRecord | undefined,
+): record is DeploymentRecord {
+  return Boolean(record && 'ethereum' in record && 'stellar' in record);
+}
 
-  const isMatchingRecord = (
+function LegacySnapshot({
+  deploymentRecord,
+  selfCheckRecord,
+}: {
+  deploymentRecord: LegacyDeploymentRecord;
+  selfCheckRecord: LegacyDeploymentRecord;
+}) {
+  const isMatchingRecord =
     deploymentRecord.registryAddress.toLowerCase() === selfCheckRecord.registryAddress.toLowerCase() &&
     deploymentRecord.escrowAddress.toLowerCase() === selfCheckRecord.escrowAddress.toLowerCase() &&
-    deploymentRecord.networkId === selfCheckRecord.networkId
-  );
-
+    deploymentRecord.networkId === selfCheckRecord.networkId;
   const hasBytecodeMismatch = Object.entries(selfCheckRecord.bytecodeHashes).some(
-    ([contractName, hash]) => deploymentRecord.bytecodeHashes?.[contractName]?.toLowerCase() !== hash.toLowerCase()
+    ([contractName, hash]) =>
+      deploymentRecord.bytecodeHashes[contractName]?.toLowerCase() !== hash.toLowerCase(),
   );
 
-  const shouldHideSnapshot = !isMatchingRecord || hasBytecodeMismatch;
-
-  if (shouldHideSnapshot) {
+  if (!isMatchingRecord || hasBytecodeMismatch) {
     const differingFields: string[] = [];
     if (deploymentRecord.registryAddress.toLowerCase() !== selfCheckRecord.registryAddress.toLowerCase()) {
-      differingFields.push(`registry: expected ${selfCheckRecord.registryAddress}, got ${deploymentRecord.registryAddress}`);
+      differingFields.push(
+        `registry: expected ${selfCheckRecord.registryAddress}, got ${deploymentRecord.registryAddress}`,
+      );
     }
     if (deploymentRecord.escrowAddress.toLowerCase() !== selfCheckRecord.escrowAddress.toLowerCase()) {
-      differingFields.push(`escrow: expected ${selfCheckRecord.escrowAddress}, got ${deploymentRecord.escrowAddress}`);
+      differingFields.push(
+        `escrow: expected ${selfCheckRecord.escrowAddress}, got ${deploymentRecord.escrowAddress}`,
+      );
     }
     if (deploymentRecord.networkId !== selfCheckRecord.networkId) {
       differingFields.push(`network: expected ${selfCheckRecord.networkId}, got ${deploymentRecord.networkId}`);
     }
-    if (hasBytecodeMismatch) {
-      differingFields.push('bytecode hashes do not match');
-    }
+    if (hasBytecodeMismatch) differingFields.push('bytecode hashes do not match');
 
     return (
       <div className="dil-snapshot dil-snapshot--hidden" data-testid="dil-snapshot-hidden">
         <div className="dil-snapshot__warning">Snapshot hidden due to mismatched deployment record</div>
         <div className="dil-snapshot__differences">
-          {differingFields.map((field, i) => (
-            <div key={i}>{field}</div>
-          ))}
+          {differingFields.map((field) => <div key={field}>{field}</div>)}
         </div>
       </div>
     );
   }
 
-  const networkConfig = NetworkConfig[deploymentRecord.networkId];
+  const networkConfig = Object.values(ETHEREUM_NETWORKS).find(
+    (network) => String(network.id) === deploymentRecord.networkId,
+  );
 
   return (
     <div className="dil-snapshot" data-testid="dil-snapshot-visible">
       <h3>Diligence Snapshot</h3>
       <div className="dil-snapshot__field">
         <span className="dil-snapshot__label">Network:</span>
-        <span className="dil-snapshot__value">{networkConfig?.name || deploymentRecord.networkId}</span>
+        <span className="dil-snapshot__value">
+          {networkConfig?.displayName || deploymentRecord.networkId}
+        </span>
       </div>
       <div className="dil-snapshot__field">
         <span className="dil-snapshot__label">Registry:</span>
@@ -77,13 +92,66 @@ export const DiligenceSnapshot: React.FC<DiligenceSnapshotProps> = ({ selfCheckR
       <div className="dil-snapshot__field">
         <span className="dil-snapshot__label">Bytecode Hashes:</span>
         <div className="dil-snapshot__hashes">
-          {Object.entries(deploymentRecord.bytecodeHashes || {}).map(([contractName, hash]) => (
+          {Object.entries(deploymentRecord.bytecodeHashes).map(([contractName, hash]) => (
             <div key={contractName}>
-              {contractName}: {hash.slice(0, 6)}...{hash.slice(-4)}
+              {`${contractName}: ${hash.slice(0, 8)}...${hash.slice(-6)}`}
             </div>
           ))}
         </div>
       </div>
+    </div>
+  );
+}
+
+export const DiligenceSnapshot: React.FC<DiligenceSnapshotProps> = ({
+  record,
+  selfCheckRecord,
+}) => {
+  const { deploymentRecord: contextRecord } = useDeploymentContext();
+
+  if (contextRecord && !isSharedRecord(selfCheckRecord)) {
+    return (
+      <LegacySnapshot
+        deploymentRecord={contextRecord}
+        selfCheckRecord={selfCheckRecord ?? contextRecord}
+      />
+    );
+  }
+
+  const snapshot = record ?? getDeploymentRecord();
+  const expected = isSharedRecord(selfCheckRecord) ? selfCheckRecord : getDeploymentRecord();
+  const differences = diffDeploymentRecords(snapshot, expected);
+
+  if (differences.length > 0) {
+    return (
+      <div className="dil-snapshot dil-snapshot--hidden" data-testid="diligence-snapshot-mismatch">
+        <div>Snapshot hidden due to mismatched deployment record</div>
+        {differences.map((field) => <div key={field}>{field}</div>)}
+      </div>
+    );
+  }
+
+  const fields: Array<[string, string | null]> = [
+    ['Ethereum HTLCEscrow address', snapshot.ethereum.escrow],
+    ['Ethereum ResolverRegistry address', snapshot.ethereum.registry],
+    ['Stellar Testnet HTLC address', snapshot.stellar.escrow],
+    ['Stellar Testnet ResolverRegistry address', snapshot.stellar.registry],
+    ['Ethereum HTLCEscrow bytecode hash', snapshot.ethereum.escrowCodeHash],
+    ['Ethereum ResolverRegistry bytecode hash', snapshot.ethereum.registryCodeHash],
+    ['Stellar Testnet HTLC wasm hash', snapshot.stellar.escrowCodeHash],
+    ['Stellar Testnet ResolverRegistry wasm hash', snapshot.stellar.registryCodeHash],
+  ];
+
+  return (
+    <div className="dil-snapshot" data-testid="dil-snapshot-visible">
+      <h3>Diligence Snapshot</h3>
+      <div data-testid="diligence-snapshot-network">{snapshot.network ?? 'unknown'}</div>
+      {fields.map(([label, value]) => (
+        <div className="dil-snapshot__field" key={label}>
+          <span>{label}</span>
+          <span>{value ?? 'Not recorded'}</span>
+        </div>
+      ))}
     </div>
   );
 };

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   Horizon, 
   Asset, 
@@ -8,11 +8,31 @@ import {
 } from '@stellar/stellar-sdk';
 import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
+import { useNetworkMode } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
-import { wakeBackend } from '../lib/wakeBackend';
+import { pingBackendWake } from '../lib/wakeBackend';
+import NetworkMismatchBanner from './NetworkMismatchBanner';
+import OrderStaleBanner from './OrderStaleBanner';
+import {
+  getActiveOrderId,
+  setActiveOrderId,
+  clearActiveOrderId,
+  getActiveOrder,
+  setActiveOrder,
+  clearActiveOrder,
+  isResponseForCurrentOrder,
+  type RecoveredOrder,
+} from '../lib/orderRecovery';
+import {
+  checkOrderFreshness,
+  classifyOrderFreshness,
+  isOrderStale,
+} from '../lib/orderFreshness';
+import RefundDialog from '../features/refund/RefundDialog';
+import type { Address } from 'viem';
 
 // Web3 imports for contract interaction
 declare global {
@@ -28,8 +48,11 @@ export interface BridgeFormProps {
   ethAddress: string;
   stellarAddress: string;
   signStellarTransaction: (xdr: string, networkPassphrase?: string) => Promise<string>;
-  /** Network/wallet mismatch detector from App. If omitted, guardrails are skipped. */
+  /** Network/wallet mismatch detector from App. */
   networkState?: NetworkModeState;
+  initialOrderId?: string | null;
+  onClaim?: (order: RecoveredOrder) => Promise<void>;
+  onRefund?: (order: RecoveredOrder) => Promise<void>;
 }
 
   // Fixed token information
@@ -164,9 +187,23 @@ const API_BASE_URL = import.meta.env.PROD
   : import.meta.env.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
-export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState }: BridgeFormProps) {
+export default function BridgeForm({
+  ethAddress,
+  stellarAddress,
+  signStellarTransaction,
+  networkState: propNetworkState,
+  initialOrderId,
+  onClaim,
+  onRefund,
+}: BridgeFormProps) {
+  const fallbackNetworkState = useNetworkMode({ ethAddress, stellarAddress });
+  const networkState = propNetworkState ?? fallbackNetworkState;
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const { status: backendStatus, isReady: backendReady, isLoading: backendLoading, refresh: refreshBackendStatus } = useBackendStatus();
+  const backendStatusState = useBackendStatus();
+  const backendStatus: string = backendStatusState.status;
+  const backendReady = backendStatus === 'reachable' || backendStatus === 'ready';
+  const backendLoading = backendStatus === 'checking' || backendStatus === 'loading';
+  const refreshBackendStatus = backendStatusState.refresh;
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -332,6 +369,14 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
   const targetNetworkMode: 'testnet' | 'mainnet' =
     order?.networkMode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet');
+  const orderFreshness = order
+    ? classifyOrderFreshness({
+        status: order.status,
+        updatedAt: order.updatedAt < 1_000_000_000_000 ? order.updatedAt * 1_000 : order.updatedAt,
+        nowMs: Date.now(),
+        timelockUnixSeconds: order.src.timelock ?? undefined,
+      })
+    : { label: 'fresh' as const, hint: '' };
 
   const isWalletNetworkMismatch = Boolean(networkState.hasAnyMismatch);
   const isOrderNetworkMismatch = Boolean(
@@ -561,7 +606,16 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     
     if (!amount || !ethAddress || !stellarAddress) {
       console.error('❌ Missing required fields');
-              alert('Please fill all fields and connect wallets.');
+      alert('Please fill all fields and connect wallets.');
+      return;
+    }
+
+    const amountBaseUnits = parseAmountToBaseUnits(
+      amount,
+      direction === 'eth_to_xlm' ? ETH_TOKEN.decimals : XLM_TOKEN.decimals,
+    );
+    if (amountBaseUnits === null) {
+      alert('Please enter a valid amount.');
       return;
     }
 
@@ -1324,8 +1378,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   const backendStatusLabel = useMemo(() => {
     if (backendLoading) return 'Checking coordinator...';
     if (!backendReady) {
-      if (backendStatus === 'down') return 'Coordinator is down';
-      if (backendStatus === 'not-ready') return 'Coordinator is starting up';
+      if (backendStatus === 'down' || backendStatus === 'unavailable') return 'Coordinator is down';
+      if (backendStatus === 'not-ready' || backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
     return null;
@@ -1337,7 +1391,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     setIsWakingBackend(true);
     try {
       // Wake must only re-check health; it must never post an order.
-      await wakeBackend();
+      pingBackendWake();
       await refreshBackendStatus();
     } catch (err) {
       console.warn('wakeBackend failed:', err);
@@ -1400,13 +1454,20 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           )}
 
           <div className="text-left">
-            <OrderStaleBanner
-              order={order}
-              isStale={isStale}
-              freshnessError={freshnessError}
-              onRetry={handleRetryFreshness}
-              isRetrying={isCheckingFreshness}
-            />
+            {freshnessError && <p role="alert">{freshnessError}</p>}
+            <OrderStaleBanner freshness={orderFreshness} />
+            {isCheckingFreshness && <p role="status">Checking order status…</p>}
+            {(freshnessError || isStale) && (
+              <button
+                type="button"
+                onClick={handleRetryFreshness}
+                disabled={isCheckingFreshness}
+                className="mt-2 inline-flex items-center gap-2 text-sm text-indigo-300 disabled:opacity-50"
+              >
+                <RefreshCw className="h-4 w-4" />
+                Refresh order status
+              </button>
+            )}
           </div>
 
           <div className="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl border border-emerald-300/25 bg-emerald-300/12 shadow-[0_18px_48px_rgba(16,185,129,0.18)]">
@@ -1744,6 +1805,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
       {showRefundDialog && order?.src?.orderId && ethAddress && (
         <RefundDialog
+          coordinatorOrderId={order.id}
           userAddress={ethAddress as Address}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}
