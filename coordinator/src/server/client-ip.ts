@@ -23,8 +23,8 @@ export function normalizeIp(raw: string): string | undefined {
   const normalized = new URL(`http://[${value}]`).hostname.slice(1, -1);
   const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(normalized);
   if (!mapped) return normalized;
-  const high = Number.parseInt(mapped[1], 16);
-  const low = Number.parseInt(mapped[2], 16);
+  const high = Number.parseInt(mapped[1]!, 16);
+  const low = Number.parseInt(mapped[2]!, 16);
   return [high >> 8, high & 255, low >> 8, low & 255].join(".");
 }
 
@@ -46,12 +46,12 @@ export function readTrustedProxyPolicy(env: NodeJS.ProcessEnv = process.env): Tr
 function forwardedAddress(entry: string): string | undefined {
   const fields = entry.split(";").filter((field) => /^\s*for\s*=/i.test(field));
   if (fields.length !== 1) return undefined;
-  return fields[0].slice(fields[0].indexOf("=") + 1);
+  return fields[0]!.slice(fields[0]!.indexOf("=") + 1);
 }
 
 export function resolveClientIp(
   req: { headers: IncomingHttpHeaders; socket: { remoteAddress?: string } },
-  policy?: TrustedProxyPolicy,
+  policy?: TrustedProxyPolicy
 ): string {
   const peer = normalizeIp(req.socket.remoteAddress ?? "");
   if (!peer || !policy?.peers.has(peer)) return peer ?? "unknown";
@@ -63,7 +63,7 @@ export function resolveClientIp(
 
   let selected = peer;
   for (let i = chain.length - 1; i >= 0 && policy.peers.has(selected); i--) {
-    const observed = policy.header === "forwarded" ? forwardedAddress(chain[i]) : chain[i];
+    const observed = policy.header === "forwarded" ? forwardedAddress(chain[i]!) : chain[i];
     const address = observed === undefined ? undefined : normalizeIp(observed);
     if (!address) break;
     selected = address;
