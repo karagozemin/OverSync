@@ -147,13 +147,14 @@ function App() {
   // Single source of truth for testnet/mainnet across URL + MetaMask + Freighter.
   // Replaces the previous local `currentNetwork` state and 2s page-reload hack
   // that allowed URL and wallet to drift apart.
-  const backendStatus = useBackendStatus();
-
   const networkState = useNetworkMode({
     ethAddress: ethAddress || undefined,
     stellarAddress: stellarAddress || undefined,
   });
   const currentNetwork = networkState.mode;
+
+  // Keyed on the active network so the reachability history never mixes networks.
+  const backendStatus = useBackendStatus(networkState.mode);
 
   const toggleNetwork = async () => {
     if (!isMainnetEnabled()) {
