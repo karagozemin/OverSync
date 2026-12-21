@@ -1,17 +1,22 @@
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 WORKDIR /app
 RUN corepack enable
-COPY package.json tsconfig.json ./
-RUN npm install --no-audit --no-fund
-COPY src ./src
-RUN npm run build
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY resolver/package.json resolver/tsconfig.json ./resolver/
+COPY packages/sdk/package.json packages/sdk/tsconfig.json ./packages/sdk/
+RUN pnpm install --filter @oversync/resolver... --frozen-lockfile
+COPY resolver/src ./resolver/src
+COPY packages/sdk/src ./packages/sdk/src
+RUN pnpm --filter @oversync/sdk build
+RUN pnpm --filter @oversync/resolver build
 
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 WORKDIR /app
-RUN corepack enable
-COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/node_modules ./node_modules
-COPY package.json ./
+COPY --from=builder /app/resolver/package.json ./package.json
+COPY --from=builder /app/resolver/dist ./dist
+COPY --from=builder /app/packages/sdk/package.json ./packages/sdk/package.json
+COPY --from=builder /app/packages/sdk/dist ./packages/sdk/dist
 # Standard OCI labels (issue #400). Declared after the last RUN so a new
 # revision does not invalidate cached layers. CI overrides the defaults with
 # --build-arg; enforced by scripts/lib/dockerfile-oci-labels.mjs.
