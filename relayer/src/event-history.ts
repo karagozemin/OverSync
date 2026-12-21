@@ -15,6 +15,10 @@ export interface EventHistoryConfig {
   compressionEnabled: boolean;
   indexingEnabled: boolean;
   storageDirectory: string;
+  /** When false, never touch disk (used by bounded replay mode). */
+  persistenceEnabled: boolean;
+  /** When true, suppress informational console logs. */
+  silent: boolean;
 }
 
 // Event index for fast searching
@@ -73,6 +77,15 @@ export interface EventBatch {
   checksum: string;
 }
 
+/** Thrown when persistence is attempted while it is disabled (replay mode). */
+export class ReplayPersistenceBlockedError extends Error {
+  readonly code = "persistence_blocked_in_replay";
+  constructor(operation: string) {
+    super(`Persistence operation "${operation}" is blocked while replay mode is active`);
+    this.name = "ReplayPersistenceBlockedError";
+  }
+}
+
 // Event replay configuration
 export interface EventReplayConfig {
   startTime: number;
@@ -99,6 +112,8 @@ export class EventHistoryManager {
       compressionEnabled: true,
       indexingEnabled: true,
       storageDirectory: './event-history',
+      persistenceEnabled: true,
+      silent: false,
       ...config
     };
 
@@ -111,8 +126,10 @@ export class EventHistoryManager {
     };
 
     this.statistics = this.initializeStatistics();
-    this.ensureStorageDirectory();
-    this.loadPersistedEvents();
+    if (this.config.persistenceEnabled) {
+      this.ensureStorageDirectory();
+      this.loadPersistedEvents();
+    }
   }
 
   /**
@@ -132,10 +149,17 @@ export class EventHistoryManager {
 
     // Check memory limit
     if (this.memoryEvents.length > this.config.maxMemoryEvents) {
-      this.persistOldestEvents();
+      if (this.config.persistenceEnabled) {
+        this.persistOldestEvents();
+      } else {
+        // In-memory mode evicts the oldest event instead of writing to disk.
+        this.memoryEvents.shift();
+      }
     }
 
-    console.log(`📚 Event added to history: ${event.eventType} for ${event.metadata.orderHash}`);
+    if (!this.config.silent) {
+      console.log(`📚 Event added to history: ${event.eventType} for ${event.metadata.orderHash}`);
+    }
   }
 
   /**
@@ -256,6 +280,7 @@ export class EventHistoryManager {
    * Export events to file
    */
   exportEvents(query: EventQuery, format: 'json' | 'csv' = 'json'): string {
+    this.assertPersistenceAllowed("exportEvents");
     const events = this.queryEvents(query).events;
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `events-export-${timestamp}.${format}`;
@@ -291,6 +316,7 @@ export class EventHistoryManager {
    * Archive old events
    */
   archiveOldEvents(): void {
+    this.assertPersistenceAllowed("archiveOldEvents");
     const cutoffDate = Date.now() - (this.config.archiveAfterDays * 24 * 60 * 60 * 1000);
     
     // Find events to archive
@@ -669,7 +695,14 @@ export class EventHistoryManager {
     };
   }
 
+  private assertPersistenceAllowed(operation: string): void {
+    if (!this.config.persistenceEnabled) {
+      throw new ReplayPersistenceBlockedError(operation);
+    }
+  }
+
   private persistOldestEvents(): void {
+    this.assertPersistenceAllowed("persistOldestEvents");
     const eventsToPersist = this.memoryEvents.splice(0, Math.floor(this.config.maxMemoryEvents / 2));
     
     // Save to disk (simplified implementation)

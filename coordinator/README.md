@@ -152,6 +152,37 @@ or the Stellar network passphrase). Applied claim/refund events are recorded in
   startup fail with `CursorMismatchError` instead of replaying the wrong chain.
 - Tests use fixture events only (`test/chain-events.test.ts`); no live RPC.
 
+## Order history freshness
+
+`GET /api/orders/history` includes additive `freshness` metadata so clients
+can tell whether an empty or short page reflects current data. `observedAt` is
+the newest persisted `updated_at` for any order touching the requested
+address (source or destination). It is computed across the whole address
+scope, independent of `limit`, `cursor` or the `address`/`eth`/`stellar`
+alias used in the request. Two covering indexes (`src_address, updated_at`
+and `dst_address, updated_at`) keep the lookup off a full table scan.
+
+```json
+{
+  "transactions": [],
+  "pagination": { "limit": 50, "count": 0, "hasMore": false, "nextCursor": null },
+  "freshness": {
+    "state": "unknown",
+    "observedAt": null,
+    "referenceTime": 1700000000,
+    "ageSeconds": null,
+    "staleAfterSeconds": 300
+  }
+}
+```
+
+- `unknown` means the address scope has no persisted observation yet.
+- `fresh` means `ageSeconds <= staleAfterSeconds`; otherwise `stale`.
+- `ageSeconds` is clamped to `0` when the stored timestamp is ahead of the
+  server clock (`referenceTime`).
+- `staleAfterSeconds` defaults to `300` and can be set with the
+  `historyStaleAfterSeconds` route option; `now` can be injected for tests.
+
 ## Tests
 
 ```bash

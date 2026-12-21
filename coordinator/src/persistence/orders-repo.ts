@@ -226,6 +226,7 @@ export class OrdersRepository {
   private readonly byPublicId: Statement;
   private readonly byHashlock: Statement;
   private readonly byAddress: Statement;
+  private readonly latestObservation: Statement;
   private readonly bySrcOrderId: Statement;
   private readonly byDstOrderId: Statement;
   private readonly byPreimage: Statement;
@@ -277,6 +278,16 @@ export class OrdersRepository {
         )
       ORDER BY created_at DESC, public_id DESC
       LIMIT :limit
+    `);
+    // Newest persisted observation for one address, independent of page size
+    // or cursor. Each branch uses the address index, so a history page never
+    // needs a full table scan.
+    this.latestObservation = db.prepare(`
+      SELECT MAX(observed_at) AS ts FROM (
+        SELECT MAX(updated_at) AS observed_at FROM orders WHERE src_address = :addr
+        UNION ALL
+        SELECT MAX(updated_at) AS observed_at FROM orders WHERE dst_address = :addr
+      ) AS latest
     `);
     this.bySrcOrderId = db.prepare(`
       SELECT * FROM orders WHERE src_chain = :chain AND src_order_id = :orderId
@@ -510,6 +521,20 @@ export class OrdersRepository {
   async findByDstOrderId(chain: Chain, orderId: string): Promise<OrderRow | null> {
     const row = await this.get<OrderDbRow>(this.byDstOrderId, { chain, orderId });
     return row ? rowToOrder(row) : null;
+  }
+
+  /**
+   * Newest `updated_at` persisted for any order touching `addr` (as source or
+   * destination), or `null` when the scope has no rows. Independent of
+   * pagination and of any page filters.
+   */
+  async getLatestObservation(addr: string): Promise<number | null> {
+    const row = await this.get<{ ts: number | string | null }>(
+      this.latestObservation,
+      { addr }
+    );
+    if (!row || row.ts === null || row.ts === undefined) return null;
+    return Number(row.ts);
   }
 
   /**

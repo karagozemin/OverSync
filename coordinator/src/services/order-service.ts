@@ -229,6 +229,8 @@ export interface OrderService {
     limit?: number,
     before?: { createdAt: number; publicId: string }
   ): Promise<OrderRow[]>;
+  /** Newest persisted observation (unix seconds) for the address, or null. */
+  getLatestObservation(address: string): Promise<number | null>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
   getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
   findByHashlock(hashlock: string): Promise<OrderRow | null>;
@@ -357,6 +359,10 @@ export class OrderService {
     before?: { createdAt: number; publicId: string }
   ): Promise<OrderRow[]> {
     return this.repo.findByAddressPage(address, limit, before);
+  }
+
+  getLatestObservation(address: string): Promise<number | null> {
+    return this.repo.getLatestObservation(address);
   }
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {

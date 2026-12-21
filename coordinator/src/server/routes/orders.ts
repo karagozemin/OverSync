@@ -20,6 +20,25 @@ export interface OrdersRouteOptions {
    * A cursor minted by a testnet coordinator is rejected on mainnet.
    */
   network?: "testnet" | "mainnet";
+  /** Age (seconds) after which history freshness is reported as stale. */
+  historyStaleAfterSeconds?: number;
+  /** Reference clock in unix seconds. Defaults to the current time. */
+  now?: () => number;
+}
+
+/** Default age before the newest observation is considered stale (5 minutes). */
+export const DEFAULT_HISTORY_STALE_AFTER_SECONDS = 300;
+
+export interface HistoryFreshness {
+  /** `unknown` when the address scope has no persisted observation yet. */
+  state: "fresh" | "stale" | "unknown";
+  /** Newest persisted `updated_at` for the address scope, unix seconds. */
+  observedAt: number | null;
+  /** Server reference time used to judge freshness, unix seconds. */
+  referenceTime: number;
+  /** Seconds since `observedAt`, clamped to 0 for future timestamps. */
+  ageSeconds: number | null;
+  staleAfterSeconds: number;
 }
 
 // Page-size contract is unchanged from the offset-based route this replaced;
@@ -119,6 +138,9 @@ function serialiseOrder(order: OrderRow | null) {
 export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions = {}): Router {
   const router = Router();
   const network = options.network ?? defaultNetwork();
+  const staleAfterSeconds =
+    options.historyStaleAfterSeconds ?? DEFAULT_HISTORY_STALE_AFTER_SECONDS;
+  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
 
   router.post("/orders/announce", async (req, res, next) => {
     try {
@@ -247,10 +269,36 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
       // Fetch one extra row to learn whether another page exists. Guessing from
       // `count === limit` would leave a "Load More" button pointing at an
       // empty page.
-      const rows = await orders.history(address, limit + 1, before);
+      const [rows, observedAt] = await Promise.all([
+        orders.history(address, limit + 1, before),
+        // Scope-wide newest observation: not affected by `limit` or cursor.
+        orders.getLatestObservation(address)
+      ]);
       const hasMore = rows.length > limit;
       const page = hasMore ? rows.slice(0, limit) : rows;
       const last = page[page.length - 1];
+
+      const referenceTime = now();
+      const freshness: HistoryFreshness =
+        observedAt === null
+          ? {
+              state: "unknown",
+              observedAt: null,
+              referenceTime,
+              ageSeconds: null,
+              staleAfterSeconds
+            }
+          : {
+              state:
+                Math.max(0, referenceTime - observedAt) > staleAfterSeconds
+                  ? "stale"
+                  : "fresh",
+              observedAt,
+              referenceTime,
+              // A future observation time is clock skew, not a negative age.
+              ageSeconds: Math.max(0, referenceTime - observedAt),
+              staleAfterSeconds
+            };
 
       const nextCursor =
         hasMore && last
@@ -264,7 +312,8 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
 
       res.json({
         transactions: page.map((o) => serialiseOrder(o)).filter(Boolean),
-        pagination: { limit, count: page.length, hasMore, nextCursor }
+        pagination: { limit, count: page.length, hasMore, nextCursor },
+        freshness
       });
     } catch (err) {
       next(err);

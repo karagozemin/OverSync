@@ -4,8 +4,8 @@
  */
 
 import { EventEmitter } from 'events';
-import { OrdersService } from './orders.js';
-import ProgressiveFillManager from './partial-fills.js';
+import type { OrdersService } from './orders.js';
+import type ProgressiveFillManager from './partial-fills.js';
 
 // 1inch Fusion+ compliant event types
 export enum EventType {
@@ -138,10 +138,12 @@ export class FusionEventManager extends EventEmitter {
   private readonly MAX_HISTORY_SIZE = 500;
   private ordersService: OrdersService;
   private progressiveFillManager?: ProgressiveFillManager;
+  private readonly silent: boolean;
 
-  constructor(ordersService: OrdersService) {
+  constructor(ordersService: OrdersService, options: { silent?: boolean } = {}) {
     super();
     this.ordersService = ordersService;
+    this.silent = options.silent ?? false;
     this.setupOrderServiceListeners();
   }
 
@@ -278,7 +280,9 @@ export class FusionEventManager extends EventEmitter {
     };
 
     this.eventListeners.set(id, fullListener);
-    console.log(`📡 Event listener registered: ${id} for ${Array.from(listener.eventTypes).join(', ')}`);
+    if (!this.silent) {
+      console.log(`📡 Event listener registered: ${id} for ${Array.from(listener.eventTypes).join(', ')}`);
+    }
     return id;
   }
 
@@ -287,7 +291,7 @@ export class FusionEventManager extends EventEmitter {
    */
   removeEventListener(id: string): boolean {
     const removed = this.eventListeners.delete(id);
-    if (removed) {
+    if (removed && !this.silent) {
       console.log(`📡 Event listener removed: ${id}`);
     }
     return removed;
@@ -325,7 +329,9 @@ export class FusionEventManager extends EventEmitter {
       }
     });
 
-    console.log(`📡 Event ${eventType} broadcasted to ${notifiedCount} listeners`);
+    if (!this.silent) {
+      console.log(`📡 Event ${eventType} broadcasted to ${notifiedCount} listeners`);
+    }
 
     // Also emit through EventEmitter for internal use
     this.emit(eventType, eventMessage);
