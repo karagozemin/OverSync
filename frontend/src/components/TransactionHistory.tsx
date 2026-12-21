@@ -19,9 +19,9 @@ import HtlcTimeline from './HtlcTimeline';
 import {
   isRealHash,
   isRealTransaction,
-  mapCoordinatorOrderToTransaction,
+  historyTransaction,
   type Transaction,
-} from '../lib/orderRecovery';
+} from '../lib/receiptHistory';
 
 interface TransactionHistoryProps {
   ethAddress?: string;
@@ -119,10 +119,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
     setIsLoading(true);
     try {
+      const network = isTestnet() ? 'testnet' : 'mainnet';
       const query = buildHistoryQuery({
         ethAddress,
         stellarAddress,
-        network: isTestnet() ? 'testnet' : 'mainnet',
+        network,
         limit: HISTORY_PAGE_SIZE,
         cursor,
       });
@@ -132,13 +133,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       if (!res.ok) throw historyErrorFromResponse(res.status, body);
 
       const page = readHistoryPage(body);
+      const local = loadFromStorage();
+      const saved = new Map(local.map(tx => [tx.id, tx]));
       const remote: Transaction[] = page.orders
-        .map(mapCoordinatorOrderToTransaction)
+        .map(order => historyTransaction(order, network, saved.get((order as { id: string }).id)))
         .filter(isRealTransaction);
 
       // Keyed by order id, so a row that shifted between pages shows up once.
       // Earlier pages stay on the list: a page is added, never swapped in.
-      const local = loadFromStorage();
       const base = seedFromCache
         ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
         : transactionsRef.current;
@@ -506,7 +508,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
                   <div className="rounded-xl border border-white/10 bg-black/10 p-3 text-center">
                     <div className="text-white font-medium">
-                      {tx.estimatedAmount} {tx.toToken}
+                      {tx.estimatedAmount || '—'} {tx.toToken}
                     </div>
                     <div className="text-xs text-slate-400">
                       {tx.toNetwork}
@@ -616,7 +618,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                     amount: tx.amount,
                     fromToken: tx.fromToken,
                     toToken: tx.toToken,
-                    estimatedAmount: tx.estimatedAmount,
+                    estimatedAmount: tx.estimatedAmount || '—',
+                    destinationNetwork: tx.toNetwork,
+                    savedEstimate: tx.estimatedAmount ? {
+                      orderId: tx.onChainOrderId || tx.id,
+                      asset: tx.toToken,
+                      network: tx.toNetwork,
+                      amount: tx.estimatedAmount,
+                    } : null,
+                    recordedAmount: tx.recordedAmount ?? null,
                     status: tx.status,
                     ethTxHash: tx.ethTxHash,
                     stellarTxHash: tx.stellarTxHash,

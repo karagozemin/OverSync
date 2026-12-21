@@ -1,4 +1,5 @@
 import { decodeEventLog, type Hex } from "viem";
+import type { ReceiptAmountSide } from "./receiptAmountComparison";
 
 /**
  * ABI fragments for the two HTLC versions OverSync currently supports.
@@ -87,6 +88,12 @@ export interface HtlcReceiptData {
   fromToken: string;
   toToken: string;
   estimatedAmount: string;
+  /** Optional saved destination estimate scoped to order, asset and network. */
+  savedEstimate?: ReceiptAmountSide | null;
+  /** Optional recorded destination amount scoped to order, asset and network. */
+  recordedAmount?: ReceiptAmountSide | null;
+  /** Optional destination network identifier for strict comparison scoping. */
+  destinationNetwork?: string;
 }
 
 const ETHERSCAN_BASE = 'https://sepolia.etherscan.io';
@@ -112,6 +119,9 @@ export function buildHtlcReceipt(params: {
   refundTxHash?: string;
   refundNetwork?: 'ethereum' | 'stellar';
   timelockUnixSeconds?: number;
+  savedEstimate?: ReceiptAmountSide | null;
+  recordedAmount?: ReceiptAmountSide | null;
+  destinationNetwork?: string;
 }): HtlcReceiptData {
   const isEthToXlm = params.direction === 'eth-to-xlm';
   const sourceChain = isEthToXlm ? 'Ethereum Sepolia' : 'Stellar Testnet';
@@ -172,6 +182,11 @@ export function buildHtlcReceipt(params: {
     fromToken: params.fromToken,
     toToken: params.toToken,
     estimatedAmount: params.estimatedAmount,
+    ...(params.savedEstimate !== undefined ? { savedEstimate: params.savedEstimate } : {}),
+    ...(params.recordedAmount !== undefined ? { recordedAmount: params.recordedAmount } : {}),
+    ...(params.destinationNetwork !== undefined
+      ? { destinationNetwork: params.destinationNetwork }
+      : {}),
   };
 }
 
