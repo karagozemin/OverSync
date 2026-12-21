@@ -12,7 +12,8 @@ const sdkSrc = path.resolve(here, "../packages/sdk/src");
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["**/*.test.ts"]
+    include: ["**/*.test.ts"],
+    fileParallelism: false
   },
   resolve: {
     alias: [

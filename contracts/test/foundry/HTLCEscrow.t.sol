@@ -208,7 +208,7 @@ contract HTLCHandler is Test {
 
         bytes memory preimage = abi.encodePacked(secret);
         uint256 orderId = htlc.nextOrderId();
-        bytes32 hashlock = _hashlock(orderId, preimage);
+        bytes32 hashlock = sha256(abi.encodePacked(orderId, preimage));
 
         vm.deal(address(this), total);
         orderId = htlc.createOrder{value: total}(
