@@ -3,6 +3,7 @@ import { Command } from "commander";
 import { runCommand } from "./commands/run.js";
 import { registerCommand, statusCommand, unregisterCommand } from "./commands/register.js";
 import { readinessCommand } from "./commands/readiness.js";
+import { planFixturesCommand } from "./commands/plan-fixtures.js";
 
 const program = new Command();
 
@@ -70,6 +71,17 @@ program
   .action(async () => {
     const code = await readinessCommand();
     process.exit(code);
+  });
+
+program
+  .command("plan-fixtures")
+  .description(
+    "Run deterministic fill-plan fixtures against the local planner adapter. " +
+      "Compares expected public outputs and exits non-zero on any mismatch. Never signs or submits."
+  )
+  .argument("<path>", "Path to a planner fixture JSON file")
+  .action((filePath: string) => {
+    process.exitCode = planFixturesCommand(filePath);
   });
 
 
