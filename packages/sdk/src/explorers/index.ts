@@ -17,6 +17,32 @@ export type EthereumNetwork = "sepolia" | "mainnet";
 /** Supported Stellar network identifiers. */
 export type StellarNetwork = "testnet" | "public";
 
+/** Supported public transfer receipt networks. */
+export type ExplorerNetwork = "testnet" | "mainnet";
+
+export type ExplorerChain = "ethereum" | "stellar";
+export type ExplorerLeg = "source" | "destination";
+export type ExplorerLinkStatus = "available" | "missing" | "invalid";
+
+export interface ExplorerReferences {
+  ethereum?: Partial<Record<ExplorerLeg, string>>;
+  stellar?: Partial<Record<ExplorerLeg, string>>;
+}
+
+export interface ExplorerLink {
+  chain: ExplorerChain;
+  leg: ExplorerLeg;
+  status: ExplorerLinkStatus;
+  reference: string | null;
+  url: string | null;
+}
+
+export interface ExplorerLinkBundle {
+  network: ExplorerNetwork;
+  supported: boolean;
+  links: ExplorerLink[];
+}
+
 // ---------------------------------------------------------------
 // Base URLs
 // ---------------------------------------------------------------
@@ -30,6 +56,69 @@ const STELLAR_BASE_URLS: Record<StellarNetwork, string> = {
   testnet: "https://stellar.expert/explorer/testnet",
   public: "https://stellar.expert/explorer/public",
 };
+
+const ETHEREUM_TX_RE = /^0x[0-9a-fA-F]{64}$/;
+const STELLAR_TX_RE = /^[0-9a-fA-F]{64}$/;
+
+function buildLink(
+  chain: ExplorerChain,
+  leg: ExplorerLeg,
+  reference: string | undefined,
+  network: ExplorerNetwork,
+): ExplorerLink {
+  if (reference === undefined || reference.trim().length === 0) {
+    return { chain, leg, status: "missing", reference: null, url: null };
+  }
+
+  const trimmed = reference.trim();
+  const valid = chain === "ethereum"
+    ? ETHEREUM_TX_RE.test(trimmed)
+    : STELLAR_TX_RE.test(trimmed);
+  if (!valid) {
+    return { chain, leg, status: "invalid", reference: trimmed, url: null };
+  }
+
+  const url = chain === "ethereum"
+    ? ethereumTxUrl(network === "testnet" ? "sepolia" : "mainnet", trimmed)
+    : stellarTxUrl(network === "testnet" ? "testnet" : "public", trimmed);
+
+  return {
+    chain,
+    leg,
+    status: url ? "available" : "invalid",
+    reference: trimmed,
+    url
+  };
+}
+
+/**
+ * Build a stable, ordered bundle of public transaction links for a receipt.
+ *
+ * The returned entries are always ordered by chain (Ethereum, Stellar) and
+ * leg (source, destination). Missing references remain explicit so callers
+ * can render partial receipts without guessing which leg is absent.
+ */
+export function buildExplorerLinkBundle(
+  network: ExplorerNetwork,
+  references: ExplorerReferences = {},
+): ExplorerLinkBundle {
+  if (network !== "testnet" && network !== "mainnet") {
+    return {
+      network,
+      supported: false,
+      links: []
+    };
+  }
+
+  const links: ExplorerLink[] = [];
+  for (const chain of ["ethereum", "stellar"] as const) {
+    for (const leg of ["source", "destination"] as const) {
+      links.push(buildLink(chain, leg, references[chain]?.[leg], network));
+    }
+  }
+
+  return { network, supported: true, links };
+}
 
 // ---------------------------------------------------------------
 // Validation helper
