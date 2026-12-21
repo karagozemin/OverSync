@@ -16,6 +16,13 @@ import {
 } from '../lib/orderHistoryCursor';
 import type { Address } from 'viem';
 import HtlcTimeline from './HtlcTimeline';
+import HistorySummaryPanel from './HistorySummaryPanel';
+import {
+  acceptHistoryPage,
+  historyScopeKey,
+  resetHistory,
+  type LoadedHistory,
+} from '../lib/historySummary';
 import {
   isRealHash,
   isRealTransaction,
@@ -54,6 +61,16 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // actually on screen. Paging must accumulate, and reading `transactions`
   // from the fetch callback's closure would fold into a stale list.
   const transactionsRef = useRef<Transaction[]>([]);
+
+  // The summary covers only orders loaded from the coordinator for the current
+  // wallet and network. A change of either empties it, and a page that resolves
+  // for an earlier scope is dropped by `acceptHistoryPage`.
+  const scopeKey = historyScopeKey({
+    ethAddress,
+    stellarAddress,
+    network: isTestnet() ? 'testnet' : 'mainnet',
+  });
+  const [loaded, setLoaded] = useState<LoadedHistory>(() => resetHistory(scopeKey));
 
   const commitTransactions = useCallback((next: Transaction[]) => {
     transactionsRef.current = next;
@@ -110,6 +127,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
    * read from state so the value used is always the one this request is for.
    */
   const fetchHistoryPage = useCallback(async (cursor: string | null, seedFromCache: boolean) => {
+    const requestScope = scopeKey;
     if (!ethAddress && !stellarAddress) {
       commitTransactions(loadFromStorage());
       setNextCursor(null);
@@ -151,6 +169,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         console.warn('Could not persist transactions:', err);
       }
       commitTransactions(merged);
+      setLoaded((prev) =>
+        acceptHistoryPage(prev, {
+          scope: requestScope,
+          orders: remote,
+          hasMore: page.nextCursor !== null,
+          replace: cursor === null,
+        })
+      );
       setNextCursor(page.nextCursor);
       setHistoryError(null);
     } catch (err) {
@@ -167,7 +193,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     } finally {
       setIsLoading(false);
     }
-  }, [ethAddress, stellarAddress, loadFromStorage, commitTransactions]);
+  }, [ethAddress, stellarAddress, scopeKey, loadFromStorage, commitTransactions]);
 
   const refreshFromCoordinator = useCallback(
     () => fetchHistoryPage(null, true),
@@ -178,6 +204,10 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     if (!nextCursor) return;
     await fetchHistoryPage(nextCursor, false);
   }, [fetchHistoryPage, nextCursor]);
+
+  useEffect(() => {
+    setLoaded((prev) => (prev.scope === scopeKey ? prev : resetHistory(scopeKey)));
+  }, [scopeKey]);
 
   useEffect(() => {
     commitTransactions(loadFromStorage());
@@ -401,6 +431,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           <p className="mt-1 text-red-100/80">{historyError}</p>
         </div>
       )}
+
+      <HistorySummaryPanel orders={loaded.orders} hasMore={loaded.hasMore} />
 
       <div className="mb-4 flex shrink-0 gap-2 overflow-x-auto pb-1">
         {[
