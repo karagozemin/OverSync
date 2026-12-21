@@ -47,7 +47,7 @@ export function createApp(deps: AppDeps): Express {
   const readinessLimit = Number(process.env.COORDINATOR_READINESS_RATE_LIMIT ?? 30);
   const readinessWindowMs = Number(process.env.COORDINATOR_READINESS_RATE_WINDOW_MS ?? 60_000);
   app.use(healthRoutes({ limit: readinessLimit, windowMs: readinessWindowMs }));
-  app.use(metricsRoutes());
+  app.use(metricsRoutes(deps.orders));
   app.use("/api", ordersRoutes(deps.orders, { network: deps.network }));
   app.use("/api", secretsRoutes(deps.secrets));
   app.use("/api", quotesRoutes(deps.quotes));

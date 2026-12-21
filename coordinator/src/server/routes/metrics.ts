@@ -1,12 +1,17 @@
 import { Router } from "express";
-import { registry } from "../../metrics.js";
+import { registry, refreshOrderMetricsGauges } from "../../metrics.js";
 import type { OrderService } from "../../services/order-service.js";
 
-export function metricsRoutes(): Router {
+export function metricsRoutes(orders?: OrderService): Router {
   const router = Router();
 
   router.get("/metrics", async (_req, res) => {
     try {
+      // Refresh the bounded order gauges from the store on every scrape so
+      // stages/directions absent from the database are reported as 0.
+      if (orders) {
+        await refreshOrderMetricsGauges(orders);
+      }
       res.set("Content-Type", registry.contentType);
       res.end(await registry.metrics());
     } catch (err) {

@@ -108,8 +108,12 @@ export function nextStatesOf(status: OrderStatus): OrderStatus[] {
 
 export {
   simulateRefundTimeline,
+  classifyRefundWindow,
   type SimulatorDirection,
   type SimulatedState,
   type RefundTimelineInput,
   type RefundTimelineResult,
+  type RefundWindow,
+  type RefundWindowInput,
+  type RefundWindowResult,
 } from "./refund-timeline.js";

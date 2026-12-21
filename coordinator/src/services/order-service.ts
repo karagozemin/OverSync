@@ -7,6 +7,7 @@ import {
   type OrderRejectedTransition,
   type AnnounceOrderInput,
   type OrderMetrics,
+  type OrderCountByStatusDirection,
   type OrderTransitionSummary,
   type Direction,
   type Chain,
@@ -261,6 +262,8 @@ export interface OrderService {
   recordClaim(input: { publicId: string; txHash: string; writer?: string }): Promise<void>;
   recordRefund(input: { publicId: string; txHash: string; writer?: string }): Promise<void>;
   getOrderMetrics(): Promise<OrderMetrics>;
+  /** Order counts grouped by lifecycle stage and direction (metric labels only). */
+  getOrderCountsByStatusAndDirection(): Promise<OrderCountByStatusDirection[]>;
   markStatus(publicId: string, status: OrderStatus, writer?: string): Promise<void>;
   getSnapshots(): Promise<OrderSnapshot[]>;
   buildClaim(orderId: string, resolverAddress: string): Promise<OrderRow>;
@@ -541,6 +544,10 @@ export class OrderService {
 
   async getOrderMetrics(): Promise<OrderMetrics> {
     return this.repo.getMetrics();
+  }
+
+  async getOrderCountsByStatusAndDirection(): Promise<OrderCountByStatusDirection[]> {
+    return this.repo.getOrderCountsByStatusAndDirection();
   }
 
   async markStatus(publicId: string, status: OrderStatus, writer?: string): Promise<void> {

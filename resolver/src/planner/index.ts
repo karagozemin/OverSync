@@ -4,6 +4,8 @@ import type {
   ObservedSourceOrder,
   DestinationOrderParams,
   FillPlan,
+  PlanComparison,
+  PlanComparisonIssue,
   PlanResult
 } from "./types.js";
 import { validateResolverConfig, validateDestinationParams } from "./validate.js";
@@ -150,6 +152,84 @@ export function buildPlan(
   return { ok: true, plan };
 }
 
+function isFillPlan(value: unknown): value is FillPlan {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "source" in value &&
+    "destination" in value &&
+    "direction" in value
+  );
+}
+
+/**
+ * Compare two validated fill plans that refer to the same source order and
+ * direction.
+ *
+ * This is a pure, local comparison: no RPC, no keys, no network. It reports
+ * exact differences in destination amount, safety deposit, asset, and
+ * relative deadline (destination timelock), while excluding private
+ * payloads (preimages, private keys, resolver secrets). Amounts are
+ * compared as bigints so a one-unit change beyond safe-integer precision
+ * is still detected exactly.
+ *
+ * Invalid input (a malformed plan, or plans that target a different source
+ * order or direction) is distinguished from a valid comparison that simply
+ * finds changes.
+ */
+export function comparePlans(a: unknown, b: unknown): PlanComparison {
+  if (!isFillPlan(a) || !isFillPlan(b)) {
+    return {
+      ok: false,
+      code: "MALFORMED_INPUT",
+      error: "Both inputs must be validated fill plans"
+    };
+  }
+
+  if (a.source.orderId !== b.source.orderId || a.direction !== b.direction) {
+    return {
+      ok: false,
+      code: "PLANS_REFER_TO_DIFFERENT_ORDERS",
+      error: `Plans refer to different source orders or directions: ${a.source.orderId}/${a.direction} vs ${b.source.orderId}/${b.direction}`
+    };
+  }
+
+  const differences: PlanComparisonIssue[] = [];
+
+  const diff = (field: string, planA: bigint | string, planB: bigint | string): void => {
+    if (planA !== planB) {
+      differences.push({ field, planA: String(planA), planB: String(planB) });
+    }
+  };
+
+  diff("destination.amount", a.destination.amount, b.destination.amount);
+  diff("destination.safetyDeposit", a.destination.safetyDeposit, b.destination.safetyDeposit);
+  diff("destination.asset", a.destination.token, b.destination.token);
+  diff("destination.relativeDeadline", a.destination.timelockSeconds, b.destination.timelockSeconds);
+
+  if (differences.length === 0) {
+    return { ok: true, identical: true, differences: [] };
+  }
+
+  return { ok: true, identical: false, differences };
+}
+
+/**
+ * Render a plan comparison as stable, human-readable text.
+ */
+export function renderPlanComparison(result: PlanComparison): string {
+  if (result.ok === false) {
+    return `plan comparison failed (${result.code}): ${result.error}`;
+  }
+  if (result.identical) {
+    return "fill plans are identical";
+  }
+  const lines = result.differences.map(
+    (d: PlanComparisonIssue) => `${d.field}: planA=${d.planA} planB=${d.planB}`
+  );
+  return `fill plans differ:\n${lines.join("\n")}`;
+}
+
 /**
  * Convenience factory: build an ObservedSourceOrder from an
  * Ethereum OrderCreated event (from the listener).
@@ -270,6 +350,7 @@ export type {
   ResolverOrder,
   ResolverPlan
 } from "./validate.js";
+export type { PlanComparison, PlanComparisonIssue } from "./types.js";
 
 export interface BuildOrderPlanOptions {
   /** Defaults to `"fill"` (lock the destination leg). */

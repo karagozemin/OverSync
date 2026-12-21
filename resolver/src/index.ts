@@ -52,6 +52,17 @@ program
   });
 
 program
+  .command("compare <planA> <planB>")
+  .description("Compare two validated fill plans for the same source order and direction (no RPC, no keys).")
+  .argument("<planA>", "Path to the first fill plan JSON file")
+  .argument("<planB>", "Path to the second fill plan JSON file")
+  .option("--json", "Emit JSON output suitable for dashboards and monitoring")
+  .action(async (planA: string, planB: string, options: { json?: boolean }) => {
+    const { compareCommand } = await import("./commands/compare.js");
+    await compareCommand({ planA, planB, json: Boolean(options.json) });
+  });
+
+program
   .command("preflight")
   .description("Validate local configuration and prints actionable setup guidance before registration or staking.")
   .action(async () => {
