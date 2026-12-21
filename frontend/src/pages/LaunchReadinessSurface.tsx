@@ -5,13 +5,14 @@
  * sober envelope (header, footnote, back-link) so reviewers see it as a
  * permanent evidence artefact rather than part of the swap UI.
  *
- * No interactive controls: nothing here can trigger a bridge or settlement
- * action, by design.
+ * No bridge or settlement action can be triggered here, by design. The route
+ * availability selector is read-only and works without a wallet.
  */
 
 import { Link } from 'react-router-dom';
 import { ArrowLeft, FileText, ShieldCheck } from 'lucide-react';
 import AuditGateTimeline from '../components/AuditGateTimeline';
+import RouteAvailabilityView from '../components/RouteAvailabilityView';
 import TestnetTractionCard from '../components/TestnetTractionCard';
 
 export default function LaunchReadinessSurface() {
@@ -52,6 +53,10 @@ export default function LaunchReadinessSurface() {
 
         <div className="mt-10">
           <TestnetTractionCard />
+        </div>
+
+        <div className="mt-10">
+          <RouteAvailabilityView />
         </div>
 
         <AuditGateTimeline />
