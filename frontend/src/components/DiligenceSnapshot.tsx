@@ -1,6 +1,6 @@
 import React from 'react';
 import { useDeploymentContext } from '../context/DeploymentContext';
-import { NetworkConfig } from '../config/networks';
+import { ETHEREUM_NETWORKS } from '../config/networks';
 
 interface DiligenceSnapshotProps {
   selfCheckRecord: {
@@ -57,7 +57,7 @@ export const DiligenceSnapshot: React.FC<DiligenceSnapshotProps> = ({ selfCheckR
     );
   }
 
-  const networkConfig = NetworkConfig[deploymentRecord.networkId];
+  const networkConfig = ETHEREUM_NETWORKS[deploymentRecord.networkId];
 
   return (
     <div className="dil-snapshot" data-testid="dil-snapshot-visible">

@@ -75,7 +75,7 @@ describe("offline reporting and consistency", () => {
 
     const report = await repo.getDailyOrderCompletionReport("2026-12-20", "2026-12-21");
     expect(report.days).toHaveLength(2);
-    expect(report.days[0].created.total).toBeGreaterThanOrEqual(0);
+    expect(report.days[0]?.created.total).toBeGreaterThanOrEqual(0);
     expect(serializeDailyOrderReportJson(report)).toContain('"days"');
     expect(serializeDailyOrderReportCsv(report).split("\n")[0]).toContain("completed_xlm_to_eth");
 

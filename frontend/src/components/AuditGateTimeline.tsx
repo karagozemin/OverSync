@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useOrder } from '../hooks/useOrder';
-import { OrderStatus } from '@over-sync/coordinator';
+import { OrderStatus } from '../lib/orderRecovery';
 
 // Map coordinator statuses to timeline steps
 const STATUS_TO_STEP: Record<OrderStatus, number> = {
@@ -39,7 +39,8 @@ export const AuditGateTimeline: React.FC<{ orderId: string }> = ({ orderId }) =>
 
     if (!order) return;
 
-    const newStep = STATUS_TO_STEP[order.status];
+    const status = order.status as OrderStatus;
+    const newStep = STATUS_TO_STEP[status];
     
     // Ignore older responses that would move the timeline backward
     if (newStep !== undefined && newStep > currentStep) {
@@ -82,3 +83,5 @@ export const AuditGateTimeline: React.FC<{ orderId: string }> = ({ orderId }) =>
     </div>
   );
 };
+
+export default AuditGateTimeline;

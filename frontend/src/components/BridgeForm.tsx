@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { 
   Horizon, 
   Asset, 
@@ -13,6 +13,22 @@ import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmou
 import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import { wakeBackend } from '../lib/wakeBackend';
+import type { Address } from 'viem';
+import NetworkMismatchBanner from './NetworkMismatchBanner';
+import OrderStaleBanner from './OrderStaleBanner';
+import RefundDialog from '../features/refund/RefundDialog';
+import {
+  checkOrderFreshness,
+  clearActiveOrder,
+  clearActiveOrderId,
+  getActiveOrder,
+  getActiveOrderId,
+  isOrderStale,
+  isResponseForCurrentOrder,
+  setActiveOrder,
+  setActiveOrderId,
+  type RecoveredOrder,
+} from '../lib/orderRecovery';
 
 // Web3 imports for contract interaction
 declare global {
@@ -30,6 +46,9 @@ export interface BridgeFormProps {
   signStellarTransaction: (xdr: string, networkPassphrase?: string) => Promise<string>;
   /** Network/wallet mismatch detector from App. If omitted, guardrails are skipped. */
   networkState?: NetworkModeState;
+  initialOrderId?: string;
+  onClaim?: (order: RecoveredOrder) => Promise<void>;
+  onRefund?: (order: RecoveredOrder) => Promise<void>;
 }
 
   // Fixed token information
@@ -164,9 +183,25 @@ const API_BASE_URL = import.meta.env.PROD
   : import.meta.env.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
-export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState }: BridgeFormProps) {
+export default function BridgeForm({
+  ethAddress,
+  stellarAddress,
+  signStellarTransaction,
+  networkState: networkStateProp,
+  initialOrderId,
+  onClaim,
+  onRefund,
+}: BridgeFormProps) {
+  const networkState = networkStateProp ?? ({
+    mode: 'testnet',
+    hasAnyMismatch: false,
+  } as unknown as NetworkModeState);
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const { status: backendStatus, isReady: backendReady, isLoading: backendLoading, refresh: refreshBackendStatus } = useBackendStatus();
+  const backend = useBackendStatus();
+  const backendStatus = backend.status;
+  const backendReady = backend.status === 'reachable';
+  const backendLoading = backend.status === 'checking';
+  const refreshBackendStatus = backend.retry;
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -664,14 +699,18 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
         'EXCHANGE_RATE': exchangeRate,
         'DIRECTION': direction
       });
-      
+
+      const amountBaseUnits = parseAmountToBaseUnits(
+        amount,
+        direction === 'eth_to_xlm' ? 18 : 7
+      );
       const orderRequest = {
         fromChain: direction === 'eth_to_xlm' ? 'ethereum' : 'stellar',
         toChain: direction === 'eth_to_xlm' ? 'stellar' : 'ethereum',
         fromToken: direction === 'eth_to_xlm' ? 'ETH' : 'XLM',
         toToken: direction === 'eth_to_xlm' ? 'XLM' : 'ETH',
         amount: amount,
-        amountBaseUnits: amountBaseUnits.toString(),
+        amountBaseUnits: amountBaseUnits?.toString() ?? '0',
         ethAddress: ethAddress,
         stellarAddress: stellarAddress,
         direction: direction,
@@ -1324,8 +1363,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   const backendStatusLabel = useMemo(() => {
     if (backendLoading) return 'Checking coordinator...';
     if (!backendReady) {
-      if (backendStatus === 'down') return 'Coordinator is down';
-      if (backendStatus === 'not-ready') return 'Coordinator is starting up';
+      if (backendStatus === 'unavailable') return 'Coordinator is down';
+      if (backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
     return null;
@@ -1744,6 +1783,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
       {showRefundDialog && order?.src?.orderId && ethAddress && (
         <RefundDialog
+          coordinatorOrderId={order.id}
           userAddress={ethAddress as Address}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}

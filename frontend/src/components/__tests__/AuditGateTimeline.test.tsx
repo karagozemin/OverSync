@@ -2,7 +2,6 @@ import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { AuditGateTimeline } from '../AuditGateTimeline';
 import { useOrder } from '../../hooks/useOrder';
-import { OrderStatus } from '@over-sync/coordinator';
 
 // Mock the useOrder hook
 jest.mock('../../hooks/useOrder');

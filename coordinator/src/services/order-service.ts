@@ -26,7 +26,13 @@ import {
   type OrderTransitionAction
 } from "../state-machine/order-machine.js";
 import { illegalOrderTransitions, ordersTotal } from "../metrics.js";
-import { QuoteService, QuoteExpiredError, QuoteNotFoundError } from "./quote-service.js";
+import {
+  QuoteService,
+  QuoteExpiredError,
+  QuoteNotFoundError,
+  QuoteTermsMismatchError,
+  QuoteAmountMismatchError
+} from "./quote-service.js";
 import { loadConfig } from "../config.js";
 import {
   validateTimelocksAtCreation,
@@ -131,15 +137,20 @@ export type AnnounceInput = z.infer<typeof announceSchema>;
  * Codes an `OrderValidationError` can carry: the timelock ordering codes and
  * the stable order state machine failure codes.
  */
-export type OrderErrorCode = TimelockValidationError | OrderFailureCode;
+export type OrderErrorCode =
+  | TimelockValidationError
+  | OrderFailureCode
+  | "quote_expired"
+  | "quote_not_found"
+  | "quote_mismatch";
 
 export class OrderValidationError extends Error {
   readonly code?: OrderErrorCode;
 
-  constructor(message: string, code?: TimelockValidationError) {
+  constructor(message: string, code?: TimelockValidationError | string) {
     super(message);
     this.name = "OrderValidationError";
-    this.code = code;
+    this.code = code as OrderErrorCode | undefined;
   }
 }
 
@@ -288,6 +299,34 @@ export class OrderService {
     if (existing) {
       throw new OrderValidationError("An order with this hashlock already exists");
     }
+
+    if (input.quoteId && this.quoteService) {
+      try {
+        this.quoteService.assertFresh(input.quoteId, input.srcAmount);
+        this.quoteService.bindOrderTerms(input.quoteId, {
+          fromAsset: input.srcAsset,
+          toAsset: input.dstAsset,
+          amount: input.srcAmount,
+          fromNetwork: input.srcChain,
+          toNetwork: input.dstChain
+        });
+      } catch (err) {
+        if (err instanceof QuoteExpiredError) {
+          throw new OrderValidationError(err.message, "quote_expired");
+        }
+        if (err instanceof QuoteNotFoundError) {
+          throw new OrderValidationError(err.message, "quote_not_found");
+        }
+        if (err instanceof QuoteTermsMismatchError) {
+          throw new OrderValidationError(err.message, "quote_mismatch");
+        }
+        if (err instanceof QuoteAmountMismatchError) {
+          throw new OrderValidationError(err.message, "quote_mismatch");
+        }
+        throw err;
+      }
+    }
+
     const { quoteId: _quoteId, ...persisted } = input as AnnounceInput & { quoteId?: string };
     return this.repo.announce(persisted);
   }
@@ -316,10 +355,11 @@ export class OrderService {
   }
 
   async recordClaim(input: { publicId: string; txHash: string }): Promise<void>;
-  async recordClaim(publicId: string, txHash: string): Promise<void>;
+  async recordClaim(publicId: string, txHash: string, writer?: string): Promise<void>;
   async recordClaim(
     inputOrPublicId: { publicId: string; txHash: string } | string,
-    txHashArg?: string
+    txHashArg?: string,
+    writer?: string
   ): Promise<void> {
     const publicId = typeof inputOrPublicId === "string"
       ? inputOrPublicId
@@ -331,6 +371,8 @@ export class OrderService {
       publicId,
       action: "claim",
       txHash,
+      writer,
+      isSameStep: order => order.status === "completed",
       logMessage: "claim recorded",
       apply: async () => {
         await this.repo.setStatus(publicId, "completed", txHash);
@@ -339,10 +381,11 @@ export class OrderService {
   }
 
   async recordRefund(input: { publicId: string; txHash: string }): Promise<void>;
-  async recordRefund(publicId: string, txHash: string): Promise<void>;
+  async recordRefund(publicId: string, txHash: string, writer?: string): Promise<void>;
   async recordRefund(
     inputOrPublicId: { publicId: string; txHash: string } | string,
-    txHashArg?: string
+    txHashArg?: string,
+    writer?: string
   ): Promise<void> {
     const publicId = typeof inputOrPublicId === "string"
       ? inputOrPublicId
@@ -354,6 +397,8 @@ export class OrderService {
       publicId,
       action: "refund",
       txHash,
+      writer,
+      isSameStep: order => order.status === "refunded",
       logMessage: "refund recorded",
       apply: async () => {
         await this.repo.setStatus(publicId, "refunded", txHash);
@@ -378,6 +423,20 @@ export class OrderService {
     if (!order) throw new OrderValidationError(`unknown order ${request.publicId}`);
     const target = ACTION_TARGET_STATUS[request.action];
     if (order.status === target && request.isSameStep?.(order) === true) {
+      await this.repo.recordRejectedTransition({
+        publicId: request.publicId,
+        from: order.status,
+        to: target,
+        action: request.action,
+        code: ORDER_FAILURE_CODES.REPEATED_STEP,
+        reason: describeTransitionFailure(
+          ORDER_FAILURE_CODES.REPEATED_STEP,
+          order.status,
+          target
+        ),
+        txHash: request.txHash ?? null,
+        writer: request.writer ?? "order-service"
+      });
       return;
     }
     let assessment = evaluateTransition(order.status, target, request.action);
@@ -511,14 +570,14 @@ export class OrderService {
     });
   }
 
-  async recordSecret(publicId: string, preimage: string, txHash: string): Promise<void> {
+  async recordSecret(publicId: string, preimage: string, txHash: string, writer?: string): Promise<void> {
     await this.advance({
       publicId,
       action: "secret",
       txHash,
+      writer,
       isSameStep: order => order.status === "secret_revealed" &&
-        order.preimage === preimage &&
-        order.secretRevealedTx === txHash,
+        order.preimage === preimage,
       logMessage: "secret recorded",
       apply: async () => {
         await this.repo.recordSecretRevealed({ publicId, preimage, txHash });

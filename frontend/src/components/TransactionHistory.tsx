@@ -133,7 +133,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
       const page = readHistoryPage(body);
       const remote: Transaction[] = page.orders
-        .map(mapCoordinatorOrderToTransaction)
+        .map((order) => mapCoordinatorOrderToTransaction(order as any))
         .filter(isRealTransaction);
 
       // Keyed by order id, so a row that shifted between pages shows up once.

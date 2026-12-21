@@ -45,6 +45,15 @@ function readHistoryAddress(query: Request["query"]): string {
 }
 
 function orderValidationResponse(err: OrderValidationError): { status: number; body: Record<string, unknown> } {
+  if (err.code === "quote_expired" || err.code === "quote_not_found" || err.code === "quote_mismatch") {
+    return {
+      status: 400,
+      body: {
+        error: err.code,
+        message: err.message
+      }
+    };
+  }
   // A refused lifecycle edge is a conflict with the stored order, not a bad
   // request: answer 409 with the stable failure code so clients can tell an
   // illegal transition apart from a malformed payload (issue #252).
