@@ -221,11 +221,9 @@ describe("deployment address check", () => {
   });
 
   it("passes check and starts both listeners when both chain pointers match", async () => {
-    mockSimulateTransaction
-      .mockResolvedValueOnce({ result: { retval: sorobanRegistry } })
-      .mockResolvedValueOnce({ result: { retval: { switch: () => ({ name: "scvBool" }), b: () => true } } })
-      .mockResolvedValueOnce({ result: { retval: sorobanRegistry } })
-      .mockResolvedValueOnce({ result: { retval: { switch: () => ({ name: "scvBool" }), b: () => true } } });
+    mockSimulateTransaction.mockResolvedValue({
+      result: { retval: sorobanRegistry }
+    });
 
     await expect(checkCommand()).resolves.toBeUndefined();
     const on = vi.spyOn(process, "on").mockImplementation(() => process);
