@@ -16,28 +16,6 @@ async function deployEscrow(registryAddress = ZERO_ADDR) {
   return (await HTLCEscrow.deploy(registryAddress, 0)) as unknown as HTLCEscrow;
 }
 
-async function deployBoundEscrow(registry: any, resolver: any) {
-  const escrow = await deployEscrow(await registry.getAddress());
-  await registry.connect(resolver).register(ethers.parseEther("1"));
-  return escrow;
-}
-
-async function deployRegistry() {
-  const [owner] = await ethers.getSigners();
-  const Token = await ethers.getContractFactory("TestERC20");
-  const token = (await Token.deploy("ResolverStake", "RST", ethers.parseEther("1000000"))) as unknown as TestERC20;
-
-  const Registry = await ethers.getContractFactory("ResolverRegistry");
-  const registry = await Registry.deploy(
-    await token.getAddress(),
-    ethers.parseEther("1"),
-    owner.address,
-    owner.address
-  );
-
-  return { token, registry };
-}
-
 async function registerResolver(registry: any, resolver: any, stake: bigint) {
   await registry.connect(resolver).register(stake);
 }
@@ -53,7 +31,7 @@ async function deployRegistry() {
   const Registry = await ethers.getContractFactory("ResolverRegistry");
   const registry = (await Registry.deploy(
     await token.getAddress(),
-    MIN_STAKE,
+    ethers.parseEther("1"),
     beneficiary.address,
     owner.address
   )) as unknown as ResolverRegistry;
@@ -220,7 +198,7 @@ describe("HTLCEscrow v2", () => {
   });
 
   describe("claimOrder", () => {
-    it("reverts when the escrow is not bound to a resolver registry", async () => {
+    it("allows claiming when no resolver registry is configured", async () => {
       const [sender, beneficiary] = await ethers.getSigners();
       const escrow = await deployEscrow();
       const preimage = randomBytes32();
@@ -237,9 +215,7 @@ describe("HTLCEscrow v2", () => {
         { value: AMOUNT + SAFETY_DEPOSIT }
       );
 
-      await expect(
-        escrow.connect(sender).claimOrder(1, preimage)
-      ).to.be.revertedWithCustomError(escrow, "ResolverNotAuthorised");
+      await expect(escrow.connect(sender).claimOrder(1, preimage)).to.not.be.reverted;
     });
 
     it("claims successfully for a registered resolver on the bound registry pair", async () => {
@@ -253,7 +229,7 @@ describe("HTLCEscrow v2", () => {
 
       const escrow = await deployEscrow(await registry.getAddress());
       const preimage = randomBytes32();
-      const hashlock = ethers.sha256(preimage);
+      const hashlock = orderHashlock(1n, preimage);
 
       await escrow.connect(sender).createOrder(
         beneficiary.address,
@@ -290,7 +266,7 @@ describe("HTLCEscrow v2", () => {
       await registerResolver(registry, relayer, ethers.parseEther("1"));
 
       const preimage = randomBytes32();
-      const hashlock = ethers.sha256(preimage);
+      const hashlock = orderHashlock(1n, preimage);
 
       await escrow.connect(sender).createOrder(
         beneficiary.address,
@@ -332,6 +308,26 @@ describe("HTLCEscrow v2", () => {
         AMOUNT,
         SAFETY_DEPOSIT,
         hashlock,
+        TIMELOCK,
+        { value: AMOUNT + SAFETY_DEPOSIT }
+      );
+
+      await expect(escrow.connect(beneficiary).claimOrder(1, preimage))
+        .to.be.revertedWithCustomError(escrow, "InvalidPreimage");
+    });
+
+    it("rejects an unbound sha256 hashlock", async () => {
+      const [sender, beneficiary] = await ethers.getSigners();
+      const escrow = await deployEscrow();
+      const preimage = randomBytes32();
+
+      await escrow.connect(sender).createOrder(
+        beneficiary.address,
+        sender.address,
+        ZERO_ADDR,
+        AMOUNT,
+        SAFETY_DEPOSIT,
+        ethers.sha256(preimage),
         TIMELOCK,
         { value: AMOUNT + SAFETY_DEPOSIT }
       );
@@ -622,7 +618,7 @@ describe("HTLCEscrow v2", () => {
       const [sender, beneficiary, cleaner] = await ethers.getSigners();
       const escrow = await deployEscrow();
       const preimage = randomBytes32();
-      const hashlock = ethers.sha256(preimage);
+      const hashlock = orderHashlock(1n, preimage);
 
       await escrow.connect(sender).createOrder(
         beneficiary.address,
@@ -700,7 +696,7 @@ describe("HTLCEscrow v2", () => {
       await registerResolver(token, registry, resolver);
 
       const preimage = randomBytes32();
-      const hashlock = ethers.sha256(preimage);
+      const hashlock = orderHashlock(1n, preimage);
 
       await escrow.connect(resolver).createOrder(
         beneficiary.address,
@@ -768,9 +764,9 @@ describe("HTLCEscrow v2", () => {
   });
 
   // -----------------------------------------------------------------------
-  // Registry-gated claimOrder tests (issue #257)
+  // Permissionless claimOrder tests with a resolver registry (issue #257)
   // -----------------------------------------------------------------------
-  describe("registry-gated claimOrder", () => {
+  describe("permissionless claimOrder with resolver registry", () => {
     const MIN_STAKE = ethers.parseEther("100");
 
     /** Deploy a fully wired registry + escrow pair. */
@@ -794,7 +790,7 @@ describe("HTLCEscrow v2", () => {
         owner.address
       );
 
-      // Escrow pointing at the registry — registry gates both create and claim
+      // The registry gates order creation; claims remain permissionless.
       const HTLCEscrowFactory = await ethers.getContractFactory("HTLCEscrow");
       const escrow = (await HTLCEscrowFactory.deploy(
         await registry.getAddress(),
@@ -809,10 +805,10 @@ describe("HTLCEscrow v2", () => {
       return { owner, slashBeneficiary, resolver, nonResolver, stakeToken, registry, escrow };
     }
 
-    /** Create a standard native-ETH order; resolver must be the sender (registry-gated). */
+    /** Create a standard native-ETH order from an active resolver. */
     async function createOrder(escrow: HTLCEscrow, resolver: any, beneficiary: any) {
       const preimage = randomBytes32();
-      const hashlock = ethers.sha256(preimage);
+      const hashlock = orderHashlock(1n, preimage);
       await escrow.connect(resolver).createOrder(
         beneficiary.address,
         resolver.address,
@@ -838,27 +834,25 @@ describe("HTLCEscrow v2", () => {
       expect(order.status).to.equal(1); // Claimed
     });
 
-    it("rejects a claim from an address that was never registered", async () => {
+    it("allows a claim from an address that was never registered", async () => {
       const { resolver, nonResolver, escrow } = await deployWithRegistry();
       const { preimage } = await createOrder(escrow, resolver, nonResolver);
 
-      // nonResolver has never been in the registry
       await expect(
         escrow.connect(nonResolver).claimOrder(1, preimage)
-      ).to.be.revertedWithCustomError(escrow, "ClaimResolverNotRegistered");
+      ).to.not.be.reverted;
     });
 
-    it("rejects a claim from a resolver removed after the order was opened", async () => {
+    it("allows a claim from a resolver removed after the order was opened", async () => {
       const { resolver, nonResolver, escrow, registry } = await deployWithRegistry();
       const { preimage } = await createOrder(escrow, resolver, nonResolver);
 
       // Resolver unregisters — order was already created while they were active
       await registry.connect(resolver).unregister();
 
-      // Former resolver cannot claim despite having created the order
       await expect(
         escrow.connect(resolver).claimOrder(1, preimage)
-      ).to.be.revertedWithCustomError(escrow, "ClaimResolverNotRegistered");
+      ).to.not.be.reverted;
     });
 
     it("refundOrder remains permissionless even when registry is set", async () => {

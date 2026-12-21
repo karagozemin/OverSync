@@ -86,7 +86,9 @@ describe("MainnetHTLC and v2 settlement parity", () => {
     for (const kind of ["v2", "mainnet"] as const) {
       it(`${kind} ${accepted ? "accepts" : "rejects"} a ${duration}-second timelock`, async () => {
         const contracts = await loadFixture(fixture);
-        const hashlock = ethers.sha256(PREIMAGE);
+        const hashlock = kind === "v2"
+          ? ethers.sha256(ethers.solidityPacked(["uint256", "bytes"], [1n, PREIMAGE]))
+          : ethers.sha256(PREIMAGE);
         const attempt = kind === "v2"
           ? contracts.v2.connect(contracts.resolver).createOrder(
               contracts.beneficiary.address, contracts.resolver.address,
@@ -113,10 +115,18 @@ describe("MainnetHTLC and v2 settlement parity", () => {
 
   for (const row of rows) {
     for (const kind of ["v2", "mainnet"] as const) {
-      it(`${row.name}: ${kind} has ${row.outcome} outcome`, async () => {
+      const expectedOutcome =
+        kind === "v2" && row.action === "claim" &&
+        (row.hash === "keccak256" || (row.preimage ?? PREIMAGE) === "0x")
+          ? "invalid preimage"
+          : row.outcome;
+      it(`${row.name}: ${kind} has ${expectedOutcome} outcome`, async () => {
         const contracts = await loadFixture(fixture);
         const preimage = row.preimage ?? PREIMAGE;
-        const hashlock = row.hash === "sha256" ? ethers.sha256(preimage) : ethers.keccak256(preimage);
+        const digest = row.hash === "sha256" ? ethers.sha256(preimage) : ethers.keccak256(preimage);
+        const hashlock = kind === "v2" && row.hash === "sha256"
+          ? ethers.sha256(ethers.solidityPacked(["uint256", "bytes"], [1n, preimage]))
+          : digest;
         const { id, timelock } = await createOrder(kind, contracts, hashlock);
         if (row.deactivatedCaller) await contracts.registry.connect(contracts.resolver).unregister();
         const contract = kind === "v2" ? contracts.v2 : contracts.mainnet;
@@ -143,7 +153,7 @@ describe("MainnetHTLC and v2 settlement parity", () => {
         const recipient = row.action === "claim" ? contracts.beneficiary.address : contracts.resolver.address;
         const balanceBefore = await ethers.provider.getBalance(recipient);
         const attempt = row.action === "claim" ? claim(row.secret ?? preimage) : refund();
-        if (row.outcome === "success") {
+        if (expectedOutcome === "success") {
           await expect(attempt).to.not.be.reverted;
           const order = kind === "v2"
             ? await contracts.v2.getOrder(id as bigint)
@@ -155,14 +165,14 @@ describe("MainnetHTLC and v2 settlement parity", () => {
             "invalid preimage": "InvalidPreimage", expired: "Expired",
             "not expired": "NotExpired", "not claimable": "OrderNotClaimable",
             "not refundable": "OrderNotRefundable",
-          }[row.outcome];
+          }[expectedOutcome];
           await expect(attempt).to.be.revertedWithCustomError(contract, error);
         } else {
           const error = {
             "invalid preimage": "Invalid secret", expired: "Order expired",
             "not expired": "Order not expired", "not claimable": "Order not claimable",
             "not refundable": "Order not refundable",
-          }[row.outcome];
+          }[expectedOutcome];
           await expect(attempt).to.be.revertedWith(error);
         }
       });

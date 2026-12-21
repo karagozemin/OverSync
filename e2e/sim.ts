@@ -7,6 +7,9 @@ export type OrderStatus = "Funded" | "Claimed" | "Refunded";
 export interface CreateOrderInput {
   hashlock: Hex;
   timelockSeconds: number;
+  amount?: bigint;
+  maker?: string;
+  recipient?: string;
   /**
    * Address attempting the create. Required only when the registry gate
    * is enabled; used to look the sender up in the active-resolver set.
@@ -67,6 +70,7 @@ export interface HtlcSim {
   claimOrder(id: bigint, preimage: Hex): void;
   refundOrder(id: bigint): void;
   getOrder(id: bigint): OrderView;
+  getEscrowBalanceFor(id: bigint): bigint;
   nextOrderId(): bigint;
   advanceTime(seconds: number): void;
   /**
@@ -104,6 +108,16 @@ abstract class BaseHtlcSim {
 
   nextOrderId(): bigint {
     return this.nextId;
+  }
+
+  setRegistryEnabled(enabled: boolean): void {
+    this.registryEnabled = enabled;
+  }
+
+  setResolverActive(resolver: string, active: boolean): void {
+    const address = resolver.toLowerCase();
+    if (active) this.activeResolvers.add(address);
+    else this.activeResolvers.delete(address);
   }
 
   createOrder(input: CreateOrderInput): bigint {

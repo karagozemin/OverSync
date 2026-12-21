@@ -1,4 +1,4 @@
-import { generateSecret } from "@oversync/sdk/secrets";
+import { generateSecret, hashOrderPreimage } from "@oversync/sdk/secrets";
 import { SimError, type HtlcSim, type SimErrorCode } from "./sim.js";
 
 /**
@@ -58,11 +58,13 @@ export function strangerAddress(sim: HtlcSim): string {
 
 function newOrder(sim: HtlcSim, sender?: string): { id: bigint; preimage: `0x${string}` } {
   const secret = generateSecret();
+  const expectedId = sim.nextOrderId();
   const id = sim.createOrder({
-    hashlock: secret.sha256,
+    hashlock: hashOrderPreimage(expectedId, secret.preimage),
     timelockSeconds: TIMELOCK_SECONDS,
     sender
   });
+  if (id !== expectedId) throw new Error("Simulator returned an unexpected order id");
   return { id, preimage: secret.preimage };
 }
 

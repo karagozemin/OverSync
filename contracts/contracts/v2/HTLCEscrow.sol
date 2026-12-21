@@ -25,13 +25,9 @@ import {IResolverRegistry} from "./interfaces/IResolverRegistry.sol";
 ///            and no `pause`. The contract is non-custodial by construction:
 ///            even the deployer cannot move locked funds.
 ///
-///         3. The `ResolverRegistry` integration gates both who may
-///            *create* orders (sybil-resistance) **and** who may *claim*
-///            them. If the registry is set, `claimOrder` will revert for
-///            any address that is not currently active in the registry —
-///            even if that resolver was active when the order was opened.
-///            This enforces off-chain resolver removal on-chain. Refunds
-///            remain fully permissionless.
+///         3. The optional `ResolverRegistry` gates who may *create* orders
+///            (sybil-resistance). Claims and refunds remain permissionless,
+///            so users can always settle an order directly.
 ///
 /// @dev Cross-chain hashlocks use sha256(abi.encodePacked(orderId,
 ///      preimage)); the order id is uint256-encoded as 32-byte big-endian.
@@ -90,7 +86,6 @@ contract HTLCEscrow is IHTLCEscrow, ReentrancyGuard {
     error Expired();
     error SafetyDepositTooSmall();
     error ResolverNotAuthorised();
-    error ClaimResolverNotRegistered();
     error NativeTransferFailed();
 
     // ---------------------------------------------------------------
@@ -186,24 +181,14 @@ contract HTLCEscrow is IHTLCEscrow, ReentrancyGuard {
         if (order.status != OrderStatus.Funded) revert OrderNotClaimable();
         if (block.timestamp > order.timelock) revert Expired();
 
-        // Registry gate: if a registry is configured, the caller must be
-        // currently active. Removing a resolver from the registry must
-        // prevent them from claiming — even for orders opened while they
-        // were registered.
-        if (address(resolverRegistry) != address(0)) {
-            if (!resolverRegistry.isActive(msg.sender)) revert ClaimResolverNotRegistered();
-        }
-
-        // Verify hashlock. We accept both sha256 and keccak256 digests
-        // so that a Soroban-side counterpart (sha256) and a classic EVM
-        // counterparty (keccak256) can share the same on-chain hashlock.
-        bytes32 sha = sha256(preimage);
-        bytes32 kek = keccak256(preimage);
+        // Hashlock v1: SHA256(uint256 orderId, 32-byte big-endian || preimage bytes).
+        if (preimage.length == 0) revert InvalidPreimage();
+        bytes32 sha = sha256(abi.encodePacked(orderId, preimage));
         if (sha != order.hashlock) revert InvalidPreimage();
 
         order.status = OrderStatus.Claimed;
         order.finalisedAt = uint64(block.timestamp);
-        order.preimageKeccak = kek;
+        order.preimageKeccak = keccak256(preimage);
 
         uint256 amount = order.amount;
         uint256 safetyDeposit = order.safetyDeposit;
