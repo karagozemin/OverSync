@@ -34,6 +34,10 @@
     "./explorers": {
       "import": "./dist/explorers/index.js",
       "types": "./dist/explorers/index.d.ts"
+    },
+    "./receipts": {
+      "import": "./dist/receipts/index.js",
+      "types": "./dist/receipts/index.d.ts"
     }
   },
   "repository": {

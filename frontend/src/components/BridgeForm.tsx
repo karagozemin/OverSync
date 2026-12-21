@@ -9,7 +9,7 @@ import {
 import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
-import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
+import { sanitizeAmountInput } from '../lib/sanitizeAmountInput';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import { wakeBackend } from '../lib/wakeBackend';
@@ -1324,10 +1324,11 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   const backendStatusLabel = useMemo(() => {
     if (backendLoading) return 'Checking coordinator...';
     if (!backendReady) {
-      if (backendStatus === 'down') return 'Coordinator is down';
-      if (backendStatus === 'not-ready') return 'Coordinator is starting up';
+      if (backendStatus === 'unavailable') return 'Coordinator is down';
+      if (backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
+    if (backendStatus === 'slow') return 'Coordinator is responding slowly';
     return null;
   }, [backendLoading, backendReady, backendStatus]);
 
@@ -1336,8 +1337,9 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     wakeInFlightRef.current = true;
     setIsWakingBackend(true);
     try {
-      // Wake must only re-check health; it must never post an order.
-      await wakeBackend();
+      // Wake must only re-check health; it must never post an order. A failed
+      // wake request still needs to update the banner via the health probe.
+      await wakeBackend().catch(() => {});
       await refreshBackendStatus();
     } catch (err) {
       console.warn('wakeBackend failed:', err);
