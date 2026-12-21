@@ -27,19 +27,26 @@ export interface HistoryCursor {
   user: string;
   /** The network this page of history belongs to. */
   network: string;
+  /** Inclusive lower bound (Unix seconds) of the filtered range, when set. */
+  from?: number;
+  /** Exclusive upper bound (Unix seconds) of the filtered range, when set. */
+  to?: number;
 }
 
 /** The request a cursor is being checked against. */
 export interface CursorScope {
   user: string;
   network: string;
+  from?: number;
+  to?: number;
 }
 
 export type CursorRejection =
   | "malformed"
   | "unsupported_version"
   | "user_mismatch"
-  | "network_mismatch";
+  | "network_mismatch"
+  | "filter_mismatch";
 
 export type CursorValidation =
   | { ok: true; cursor: HistoryCursor }
@@ -61,13 +68,15 @@ function normaliseNetwork(network: string): string {
  * frontend can drop it straight into a `URLSearchParams`.
  */
 export function encodeHistoryCursor(cursor: HistoryCursor): string {
-  const payload = {
+  const payload: Record<string, unknown> = {
     v: CURSOR_VERSION,
     c: Math.trunc(cursor.createdAt),
     p: cursor.publicId.toLowerCase(),
     u: normaliseUser(cursor.user),
     n: normaliseNetwork(cursor.network)
   };
+  if (cursor.from !== undefined) payload.f = Math.trunc(cursor.from);
+  if (cursor.to !== undefined) payload.t = Math.trunc(cursor.to);
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
@@ -86,14 +95,19 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
   }
   if (typeof parsed !== "object" || parsed === null) return null;
 
-  const { v, c, p, u, n } = parsed as Record<string, unknown>;
+  const { v, c, p, u, n, f, t } = parsed as Record<string, unknown>;
   if (v !== CURSOR_VERSION) return null;
   if (typeof c !== "number" || !Number.isInteger(c) || c < 0) return null;
   if (typeof p !== "string" || !PUBLIC_ID.test(p)) return null;
   if (typeof u !== "string" || u.length === 0) return null;
   if (typeof n !== "string" || !NETWORK.test(n)) return null;
+  if (f !== undefined && (typeof f !== "number" || !Number.isInteger(f) || f < 0)) return null;
+  if (t !== undefined && (typeof t !== "number" || !Number.isInteger(t) || t < 0)) return null;
 
-  return { createdAt: c, publicId: p, user: u, network: n };
+  const cursor: HistoryCursor = { createdAt: c, publicId: p, user: u, network: n };
+  if (f !== undefined) cursor.from = f;
+  if (t !== undefined) cursor.to = t;
+  return cursor;
 }
 
 /**
@@ -124,6 +138,13 @@ export function validateHistoryCursor(raw: unknown, scope: CursorScope): CursorV
       ok: false,
       reason: "user_mismatch",
       message: "Cursor was issued for a different user"
+    };
+  }
+  if (cursor.from !== scope.from || cursor.to !== scope.to) {
+    return {
+      ok: false,
+      reason: "filter_mismatch",
+      message: "Cursor was issued for a different date range"
     };
   }
   return { ok: true, cursor };

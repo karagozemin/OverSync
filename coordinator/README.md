@@ -268,3 +268,53 @@ running it when no fixtures exist is a safe no-op.
 > does **not** remove existing fixtures from the database. It only prevents
 > new fixtures from being seeded on next startup. Use one of the removal
 > methods above to clean up.
+
+## Transaction history date filter
+
+`GET /api/orders/history` accepts optional `from` and `to` query parameters as
+non-negative integer Unix seconds. The range is half-open:
+`created_at >= from` and `created_at < to`. The filter is applied before the
+keyset cursor, so paging inside a range never leaks orders outside it.
+
+- Both parameters are optional; omit one to leave that side open.
+- `from > to` or a malformed bound returns `400 invalid_date_range`.
+- The issued cursor is bound to the same `from`/`to` pair. Reusing a cursor
+  with a different range (or no range) returns `400 invalid_cursor` with
+  `reason: "filter_mismatch"`.
+
+### Reproducible example
+
+Suppose the coordinator holds three orders for `0x1111...1111` created at Unix
+seconds `1700000000`, `1700000100`, and `1700000200`.
+
+```bash
+# Inclusive local-day bounds are translated by the frontend into UTC seconds:
+# from = 1700000100 (inclusive), to = 1700000200 (exclusive).
+curl "http://localhost:3001/api/orders/history?address=0x1111111111111111111111111111111111111111&from=1700000100&to=1700000200&limit=1"
+```
+
+Expected first response (only the order at `1700000100`; the row at
+`1700000200` is excluded by the half-open upper bound):
+
+```json
+{
+  "transactions": [{ "id": "order-b", "createdAt": 1700000100 }],
+  "pagination": { "limit": 1, "count": 1, "hasMore": false, "nextCursor": null }
+}
+```
+
+Reusing that request's cursor with different bounds:
+
+```bash
+curl "http://localhost:3001/api/orders/history?address=0x1111111111111111111111111111111111111111&from=1700000000&to=1700000100&cursor=<previous-nextCursor>"
+```
+
+Expected response:
+
+```json
+{
+  "error": "invalid_cursor",
+  "reason": "filter_mismatch",
+  "message": "Cursor was issued for a different date range"
+}
+```

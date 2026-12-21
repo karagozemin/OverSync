@@ -270,6 +270,8 @@ export class OrdersRepository {
     this.byAddress = db.prepare(`
       SELECT * FROM orders
       WHERE (src_address = :addr OR dst_address = :addr)
+        AND (:hasFrom = 0 OR created_at >= :fromTs)
+        AND (:hasTo = 0 OR created_at < :toTs)
         AND (
           :hasCursor = 0
           OR created_at < :cursorCreatedAt
@@ -518,15 +520,25 @@ export class OrdersRepository {
    * Pass `before` to continue from a previous page's last row. Rows strictly
    * older than that keyset are returned, so an order inserted after the first
    * page was served cannot push an already-seen order off the end.
+   *
+   * `range` is a half-open UTC interval in Unix seconds:
+   * `created_at >= from` (when set) and `created_at < to` (when set). It is
+   * applied before the keyset condition so page boundaries stay inside the
+   * selected window.
    */
   async findByAddressPage(
     addr: string,
     limit: number,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]> {
     const rows = await this.all<OrderDbRow>(this.byAddress, {
       addr,
       limit,
+      hasFrom: range?.from !== undefined ? 1 : 0,
+      fromTs: range?.from ?? 0,
+      hasTo: range?.to !== undefined ? 1 : 0,
+      toTs: range?.to ?? 0,
       hasCursor: before ? 1 : 0,
       cursorCreatedAt: before?.createdAt ?? 0,
       cursorPublicId: before?.publicId ?? ""

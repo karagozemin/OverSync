@@ -303,3 +303,133 @@ describe("GET /api/orders/history — invalid cursors", () => {
     expect(res.body.error).toBe("address_required");
   });
 });
+
+describe("GET /api/orders/history — date range filter", () => {
+  it("treats from as inclusive and to as exclusive", async () => {
+    insertOrder(hex("1"), T - 2);
+    insertOrder(hex("2"), T - 1);
+    insertOrder(hex("3"), T);
+    insertOrder(hex("4"), T + 1);
+
+    const page = await history({
+      address: USER,
+      limit: "50",
+      from: String(T - 1),
+      to: String(T)
+    });
+
+    expect(ids(page)).toEqual([hex("2")]);
+  });
+
+  it("applies the range before pagination and walks adjacent pages inside it", async () => {
+    const rows = seedSixOrders(); // T, T, T-1, T-1, T-2, T-2
+    insertOrder(hex("a"), T + 1); // newer than range
+    insertOrder(hex("b"), T - 3); // older than range
+
+    const first = await history({
+      address: USER,
+      limit: "2",
+      from: String(T - 2),
+      to: String(T)
+    });
+    expect(ids(first)).toEqual([hex("4"), hex("3")]);
+    expect(first.pagination.hasMore).toBe(true);
+
+    const second = await history({
+      address: USER,
+      limit: "2",
+      from: String(T - 2),
+      to: String(T),
+      cursor: first.pagination.nextCursor!
+    });
+    expect(ids(second)).toEqual([hex("2"), hex("1")]);
+    expect(second.pagination.hasMore).toBe(false);
+    expect(second.pagination.nextCursor).toBeNull();
+
+    const seen = [...ids(first), ...ids(second)];
+    expect(seen.sort()).toEqual(
+      rows
+        .filter((r) => r.createdAt >= T - 2 && r.createdAt < T)
+        .map((r) => r.publicId)
+        .sort()
+    );
+  });
+
+  it("rejects a cursor issued for a different date range", async () => {
+    seedSixOrders();
+    const first = await history({ address: USER, limit: "2" });
+
+    const res = await request(app)
+      .get("/api/orders/history")
+      .query({
+        address: USER,
+        limit: "2",
+        from: String(T - 1),
+        to: String(T + 1),
+        cursor: first.pagination.nextCursor!
+      });
+
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("invalid_cursor");
+    expect(res.body.reason).toBe("filter_mismatch");
+  });
+
+  it("rejects an unbounded cursor when a date range is added", async () => {
+    seedSixOrders();
+    const filtered = await history({
+      address: USER,
+      limit: "2",
+      from: String(T - 1),
+      to: String(T + 1)
+    });
+
+    const res = await request(app)
+      .get("/api/orders/history")
+      .query({ address: USER, limit: "2", cursor: filtered.pagination.nextCursor! });
+
+    expect(res.status).toBe(400);
+    expect(res.body.reason).toBe("filter_mismatch");
+  });
+
+  it("still accepts a cursor with the same range when from or to is omitted", async () => {
+    seedSixOrders();
+    const first = await history({ address: USER, limit: "2", to: String(T) });
+    expect(ids(first)).toEqual([hex("4"), hex("3")]);
+
+    const second = await history({
+      address: USER,
+      limit: "2",
+      to: String(T),
+      cursor: first.pagination.nextCursor!
+    });
+    expect(ids(second)).toEqual([hex("2"), hex("1")]);
+  });
+
+  it("rejects malformed or reversed bounds", async () => {
+    for (const query of [
+      { from: "-1" },
+      { from: "abc" },
+      { from: "1.5" },
+      { to: "0x10" },
+      { from: String(T), to: String(T - 1) }
+    ]) {
+      const res = await request(app)
+        .get("/api/orders/history")
+        .query({ address: USER, ...query });
+      expect(res.status, JSON.stringify(query)).toBe(400);
+      expect(res.body.error).toBe("invalid_date_range");
+    }
+  });
+
+  it("returns an empty page when no order falls in the range", async () => {
+    seedSixOrders();
+    const page = await history({
+      address: USER,
+      limit: "5",
+      from: String(T + 100),
+      to: String(T + 200)
+    });
+    expect(page.transactions).toEqual([]);
+    expect(page.pagination.hasMore).toBe(false);
+  });
+});

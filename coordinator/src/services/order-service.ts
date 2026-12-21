@@ -227,7 +227,8 @@ export interface OrderService {
   history(
     address: string,
     limit?: number,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
   getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
@@ -354,9 +355,10 @@ export class OrderService {
   history(
     address: string,
     limit = DEFAULT_HISTORY_LIMIT,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]> {
-    return this.repo.findByAddressPage(address, limit, before);
+    return this.repo.findByAddressPage(address, limit, before, range);
   }
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {

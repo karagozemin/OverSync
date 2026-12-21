@@ -143,3 +143,29 @@ describe("validateHistoryCursor", () => {
     if (!result.ok) expect(result.message).toMatch(/cursor/i);
   });
 });
+
+describe("cursor date range binding", () => {
+  it("round-trips a cursor with a date range", () => {
+    const ranged = { ...keyset, from: 1_699_000_000, to: 1_700_000_000 };
+    expect(decodeHistoryCursor(encodeHistoryCursor(ranged))).toEqual(ranged);
+  });
+
+  it("rejects a cursor whose range differs from the request", () => {
+    const ranged = encodeHistoryCursor({ ...keyset, from: 1, to: 2 });
+    const result = validateHistoryCursor(ranged, { ...scope, from: 2, to: 3 });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("filter_mismatch");
+  });
+
+  it("rejects a bounded cursor on an unbounded request", () => {
+    const ranged = encodeHistoryCursor({ ...keyset, from: 1, to: 2 });
+    const result = validateHistoryCursor(ranged, scope);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("filter_mismatch");
+  });
+
+  it("rejects a cursor with a non-integer bound", () => {
+    const bad = token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "testnet", f: 1.5 });
+    expect(decodeHistoryCursor(bad)).toBeNull();
+  });
+});

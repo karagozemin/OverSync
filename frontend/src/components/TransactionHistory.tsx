@@ -10,7 +10,10 @@ import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
 import {
   buildHistoryQuery,
+  filterTransactionsByDateRange,
   historyErrorFromResponse,
+  isWithinDateRange,
+  localDateRangeToUnix,
   mergeHistoryPage,
   readHistoryPage,
 } from '../lib/orderHistoryCursor';
@@ -50,6 +53,13 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // Opaque token for the next page, issued by the coordinator. Never built here.
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  // Inclusive local calendar dates (YYYY-MM-DD). Empty means "no bound".
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  // Incremented for every request and every filter change. A response whose
+  // sequence is stale is dropped, so a slow page from an old filter can never
+  // overwrite the list for the current one.
+  const requestSeqRef = useRef(0);
   // Mirrors `transactions` so a page can be folded into the list that is
   // actually on screen. Paging must accumulate, and reading `transactions`
   // from the fetch callback's closure would fold into a stale list.
@@ -110,13 +120,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
    * read from state so the value used is always the one this request is for.
    */
   const fetchHistoryPage = useCallback(async (cursor: string | null, seedFromCache: boolean) => {
+    const parsed = localDateRangeToUnix({ fromDate, toDate });
+    const range = parsed.error ? null : parsed.range;
     if (!ethAddress && !stellarAddress) {
-      commitTransactions(loadFromStorage());
+      commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
       setNextCursor(null);
       setHistoryError(null);
       return;
     }
+    if (parsed.error) return;
 
+    const seq = ++requestSeqRef.current;
     setIsLoading(true);
     try {
       const query = buildHistoryQuery({
@@ -125,28 +139,38 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         network: isTestnet() ? 'testnet' : 'mainnet',
         limit: HISTORY_PAGE_SIZE,
         cursor,
+        from: range?.from ?? null,
+        to: range?.to ?? null,
       });
       const res = await fetch(`${API_BASE_URL}/api/orders/history?${query}`);
 
       const body = await res.json().catch(() => null);
+      if (seq !== requestSeqRef.current) return;
       if (!res.ok) throw historyErrorFromResponse(res.status, body);
 
       const page = readHistoryPage(body);
       const remote: Transaction[] = page.orders
         .map(mapCoordinatorOrderToTransaction)
         .filter(isRealTransaction);
+      if (seq !== requestSeqRef.current) return;
 
       // Keyed by order id, so a row that shifted between pages shows up once.
       // Earlier pages stay on the list: a page is added, never swapped in.
       const local = loadFromStorage();
+      const localInRange = filterTransactionsByDateRange(local, range);
       const base = seedFromCache
-        ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
+        ? mergeHistoryPage<Transaction>(transactionsRef.current, localInRange)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote).sort(
-        (a, b) => b.timestamp - a.timestamp
-      );
+      const merged = mergeHistoryPage<Transaction>(base, remote)
+        .filter((tx) => isWithinDateRange(tx.timestamp, range))
+        .sort((a, b) => b.timestamp - a.timestamp);
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        // Persist the full cache, not the filtered view: entries outside the
+        // selected range must survive a filtered fetch.
+        const persisted = mergeHistoryPage<Transaction>(local, remote).sort(
+          (a, b) => b.timestamp - a.timestamp
+        );
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
       } catch (err) {
         console.warn('Could not persist transactions:', err);
       }
@@ -154,6 +178,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       setNextCursor(page.nextCursor);
       setHistoryError(null);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       // A rejected cursor is a hard stop, not a fallback: rendering the local
       // cache as if it were the next page would silently show a short list.
       const message =
@@ -163,11 +188,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       // A failed *later* page must leave the loaded pages untouched, so the
       // user can tell the difference between "no more orders" and "we lost the
       // cursor". Only a failed first page falls back to the local cache.
-      if (cursor === null) commitTransactions(loadFromStorage());
+      if (cursor === null) commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
     } finally {
-      setIsLoading(false);
+      if (seq === requestSeqRef.current) setIsLoading(false);
     }
-  }, [ethAddress, stellarAddress, loadFromStorage, commitTransactions]);
+  }, [ethAddress, stellarAddress, fromDate, toDate, loadFromStorage, commitTransactions]);
 
   const refreshFromCoordinator = useCallback(
     () => fetchHistoryPage(null, true),
@@ -179,10 +204,28 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     await fetchHistoryPage(nextCursor, false);
   }, [fetchHistoryPage, nextCursor]);
 
+  const parsedRange = localDateRangeToUnix({ fromDate, toDate });
+
   useEffect(() => {
-    commitTransactions(loadFromStorage());
+    // Discard any in-flight response from the previous filter, then reset the
+    // pager: a cursor is bound to the date range that minted it.
+    requestSeqRef.current += 1;
+    const parsed = localDateRangeToUnix({ fromDate, toDate });
+    const range = parsed.error ? null : parsed.range;
+    setNextCursor(null);
+    setHistoryError(null);
+    commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
+    if (parsed.error) {
+      setIsLoading(false);
+      return;
+    }
     void fetchHistoryPage(null, true);
-  }, [loadFromStorage, fetchHistoryPage, commitTransactions]);
+  }, [fromDate, toDate, loadFromStorage, fetchHistoryPage, commitTransactions]);
+
+  const clearDates = () => {
+    setFromDate('');
+    setToDate('');
+  };
 
   const getStatusColor = (status: Transaction['status']) => {
     switch (status) {
@@ -392,6 +435,53 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         </button>
       </div>
 
+      <div className="mb-4 flex shrink-0 flex-wrap items-end gap-3">
+        <div className="flex flex-col gap-1">
+          <label htmlFor="history-from-date" className="text-xs font-medium text-slate-400">
+            From date
+          </label>
+          <input
+            id="history-from-date"
+            type="date"
+            value={fromDate}
+            max={toDate || undefined}
+            onChange={(e) => setFromDate(e.target.value)}
+            className="rounded-lg border border-white/10 bg-white/[0.045] px-3 py-2 text-sm text-slate-200 [color-scheme:dark]"
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="history-to-date" className="text-xs font-medium text-slate-400">
+            To date
+          </label>
+          <input
+            id="history-to-date"
+            type="date"
+            value={toDate}
+            min={fromDate || undefined}
+            onChange={(e) => setToDate(e.target.value)}
+            className="rounded-lg border border-white/10 bg-white/[0.045] px-3 py-2 text-sm text-slate-200 [color-scheme:dark]"
+          />
+        </div>
+        {(fromDate || toDate) && (
+          <button
+            type="button"
+            onClick={clearDates}
+            className="rounded-full border border-white/10 bg-white/[0.045] px-4 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
+          >
+            Clear dates
+          </button>
+        )}
+      </div>
+
+      {parsedRange.error && (
+        <div
+          role="alert"
+          className="mb-4 shrink-0 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100"
+        >
+          {parsedRange.error}
+        </div>
+      )}
+
       {historyError && (
         <div
           role="alert"
@@ -429,10 +519,21 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
             <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.045]">
               <Clock className="h-8 w-8 text-slate-400" />
             </div>
-            <p className="text-lg text-slate-300">No transactions yet</p>
-            <p className="mt-1 text-sm text-slate-500">
-              Your real cross-chain swaps will appear here after the first transaction
-            </p>
+            {parsedRange.active && !parsedRange.error ? (
+              <>
+                <p className="text-lg text-slate-300">No transactions in this date range</p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Try a wider range or clear the date filter to see all swaps
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-lg text-slate-300">No transactions yet</p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Your real cross-chain swaps will appear here after the first transaction
+                </p>
+              </>
+            )}
           </div>
         ) : (
           filteredTransactions.map((tx) => (
