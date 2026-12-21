@@ -4,6 +4,7 @@ import { sepolia, mainnet } from "viem/chains";
 import { rpc, Contract, Keypair, TransactionBuilder, Networks, nativeToScVal, scValToNative } from "@stellar/stellar-sdk";
 import { loadConfig } from "../config.js";
 import { checkResolverNetworkAgreement } from "../network-agreement.js";
+import { printPreflightJson } from "./preflight-report.js";
 
 const EVM_KEY_RE = /^0x[0-9a-fA-F]{64}$/;
 const EVM_ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
@@ -480,7 +481,12 @@ export async function runPreflightChecks(): Promise<PreflightCheckResult[]> {
   return results;
 }
 
-export async function preflightCommand(): Promise<number> {
+export async function preflightCommand(options: { json?: boolean } = {}): Promise<number> {
+  if (options.json) {
+    // One parseable JSON document on stdout; exit 1 on any failure, else 0
+    // (skipped checks alone do not fail the command).
+    return printPreflightJson(await runPreflightChecks());
+  }
   console.log("");
   console.log("=== OverSync Resolver Preflight Validation ===");
   console.log("");

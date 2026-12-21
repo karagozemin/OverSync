@@ -53,10 +53,11 @@ program
 
 program
   .command("preflight")
-  .description("Validate local configuration and prints actionable setup guidance before registration or staking.")
-  .action(async () => {
+  .description("Validate local configuration and prints actionable setup guidance before registration or staking. Exits 1 when any check fails, 0 otherwise (skipped checks alone do not fail).")
+  .option("--json", "Emit one versioned JSON document on stdout instead of the human format (same exit behavior)")
+  .action(async (options) => {
     const { preflightCommand } = await import("./commands/preflight.js");
-    const code = await preflightCommand();
+    const code = await preflightCommand({ json: Boolean(options.json) });
     process.exit(code);
   });
 
