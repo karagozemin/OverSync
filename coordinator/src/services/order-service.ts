@@ -4,6 +4,7 @@ import {
   OrdersRepository,
   type OrderRow,
   type OrderSnapshot,
+  type OrderHistoryPage,
   type OrderRejectedTransition,
   type AnnounceOrderInput,
   type OrderMetrics,
@@ -229,6 +230,13 @@ export interface OrderService {
     limit?: number,
     before?: { createdAt: number; publicId: string }
   ): Promise<OrderRow[]>;
+  historyPage(
+    address: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot?: boolean
+  ): Promise<OrderHistoryPage>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
   getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
   findByHashlock(hashlock: string): Promise<OrderRow | null>;
@@ -357,6 +365,16 @@ export class OrderService {
     before?: { createdAt: number; publicId: string }
   ): Promise<OrderRow[]> {
     return this.repo.findByAddressPage(address, limit, before);
+  }
+
+  historyPage(
+    address: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot = false
+  ): Promise<OrderHistoryPage> {
+    return this.repo.findByAddressHistoryPage(address, limit, before, snapshotId, captureSnapshot);
   }
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {

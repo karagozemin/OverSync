@@ -233,6 +233,7 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     // cursor from another user or another network is a hard error rather than
     // a silently short page.
     let before: Pick<HistoryCursor, "createdAt" | "publicId"> | undefined;
+    let snapshotId: number | undefined;
     const cursorParam = req.query.cursor;
     if (cursorParam !== undefined) {
       const validation = validateHistoryCursor(cursorParam, { user: address, network });
@@ -241,13 +242,22 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
         return;
       }
       before = { createdAt: validation.cursor.createdAt, publicId: validation.cursor.publicId };
+      snapshotId = validation.cursor.snapshotId;
     }
 
     try {
       // Fetch one extra row to learn whether another page exists. Guessing from
       // `count === limit` would leave a "Load More" button pointing at an
       // empty page.
-      const rows = await orders.history(address, limit + 1, before);
+      const historyPage = await orders.historyPage(
+        address,
+        limit + 1,
+        before,
+        snapshotId,
+        cursorParam === undefined
+      );
+      const rows = historyPage.rows;
+      const nextSnapshotId = cursorParam === undefined ? historyPage.snapshotId : snapshotId;
       const hasMore = rows.length > limit;
       const page = hasMore ? rows.slice(0, limit) : rows;
       const last = page[page.length - 1];
@@ -258,7 +268,8 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
               createdAt: last.createdAt,
               publicId: last.publicId,
               user: address,
-              network
+              network,
+              ...(typeof nextSnapshotId === "number" ? { snapshotId: nextSnapshotId } : {})
             })
           : null;
 
