@@ -16,6 +16,10 @@ import {
 } from '../lib/orderHistoryCursor';
 import type { Address } from 'viem';
 import HtlcTimeline from './HtlcTimeline';
+import PinToggle from './PinToggle';
+import PinnedTransfers from './PinnedTransfers';
+import { useTransferBookmarks } from '../hooks/useTransferBookmarks';
+import { resolveBookmarks } from '../lib/transferBookmarks';
 import {
   isRealHash,
   isRealTransaction,
@@ -59,6 +63,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     transactionsRef.current = next;
     setTransactions(next);
   }, []);
+
+  // Pins are public order ids scoped to this account and network. They resolve against every loaded
+  // row, so the list filter and paging never hide a pinned transfer.
+  const bookmarks = useTransferBookmarks({
+    network: isTestnet() ? 'testnet' : 'mainnet',
+    ethAddress,
+    stellarAddress,
+  });
+  const pinnedRows = resolveBookmarks(bookmarks.ids, transactions);
 
   const isTxExpanded = (tx: Transaction): boolean => {
     if (expandedTxIds.has(tx.id + '_hidden')) {
@@ -423,6 +436,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         ))}
       </div>
 
+      <PinnedTransfers
+        pinned={pinnedRows}
+        onUnpin={bookmarks.unpin}
+        persistent={bookmarks.persistent}
+        notice={bookmarks.notice}
+        formatAge={formatTime}
+      />
+
       <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1">
         {filteredTransactions.length === 0 ? (
           <div className="rounded-2xl border border-white/10 bg-white/[0.035] py-12 text-center">
@@ -526,6 +547,13 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   />
                 </div>
                 <div className="flex items-center gap-2">
+                  {(ethAddress || stellarAddress) && (
+                    <PinToggle
+                      orderId={tx.id}
+                      pinned={bookmarks.isPinned(tx.id)}
+                      onToggle={(id, pinned) => (pinned ? bookmarks.unpin(id) : bookmarks.pin(id))}
+                    />
+                  )}
                   {isTestnetTx(tx) && (
                     <button
                       onClick={() => toggleExpandTx(tx.id, tx.status === 'pending')}
