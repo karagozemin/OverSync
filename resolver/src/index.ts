@@ -71,7 +71,21 @@ program
     const code = await readinessCommand();
     process.exit(code);
   });
-
+program
+  .command("evaluate")
+  .description(
+    "Evaluate a bounded JSON fixture of recorded source orders against the planner at a fixed " +
+      "reference time. Fully offline: reads no wallet config, makes no RPC calls and submits nothing. " +
+      "Exits 0 when every row is accepted, 1 when any row is rejected, 2 when the fixture is unusable."
+  )
+  .argument("<fixture>", "Path to the JSON fixture (see resolver/fixtures/)")
+  .option("--json", "Emit machine-readable JSON instead of the summary", false)
+  .option("--fee-bps <bps>", "Resolver fee in basis points (default: planner default)")
+  .option("--timelock-buffer <seconds>", "Timelock buffer in seconds (default: planner default)")
+  .action(async (fixture: string, options: { json: boolean; feeBps?: string; timelockBuffer?: string }) => {
+    const { evaluateCommand } = await import("./commands/evaluate.js");
+    process.exit(evaluateCommand(fixture, options));
+  });
 
 program.parseAsync().catch((err) => {
   console.error(err);

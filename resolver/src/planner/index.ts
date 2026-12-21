@@ -19,6 +19,11 @@ export interface PlanOptions {
   feeBasisPoints?: bigint;
   /** Dry-run mode: never requires private keys. */
   dryRun: boolean;
+  /**
+   * Reference time in unix seconds. Defaults to the wall clock. Offline
+   * evaluation passes a fixed value so the outcome is deterministic.
+   */
+  nowSeconds?: bigint;
 }
 
 const DEFAULT_TIMELOCK_BUFFER = 600n; // 10 minutes
@@ -93,7 +98,7 @@ export function buildPlan(
   const timelockBuffer = opts.timelockBufferSeconds ?? DEFAULT_TIMELOCK_BUFFER;
   const feeBp = opts.feeBasisPoints ?? DEFAULT_FEE_BASIS_POINTS;
 
-  const nowSeconds = BigInt(Math.floor(Date.now() / 1000));
+  const nowSeconds = opts.nowSeconds ?? BigInt(Math.floor(Date.now() / 1000));
   const timelockSeconds = computeTimelockSeconds(
     order.timelock,
     nowSeconds,
