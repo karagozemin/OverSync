@@ -5,13 +5,11 @@ import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
 import HtlcReceiptCard from './HtlcReceiptCard';
-import SafeExternalLink from './SafeExternalLink';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
 import {
   buildHistoryQuery,
   historyErrorFromResponse,
-  mergeHistoryPage,
   readHistoryPage,
 } from '../lib/orderHistoryCursor';
 import type { Address } from 'viem';
@@ -20,6 +18,7 @@ import {
   isRealHash,
   isRealTransaction,
   mapCoordinatorOrderToTransaction,
+  mergeTransactions,
   type Transaction,
 } from '../lib/orderRecovery';
 
@@ -134,17 +133,16 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       const page = readHistoryPage(body);
       const remote: Transaction[] = page.orders
         .map(mapCoordinatorOrderToTransaction)
+        .map((transaction) => ({ ...transaction, coordinatorOrderId: transaction.id }))
         .filter(isRealTransaction);
 
-      // Keyed by order id, so a row that shifted between pages shows up once.
+      // Merge repeated orders and reconcile local entries by their on-chain identifiers.
       // Earlier pages stay on the list: a page is added, never swapped in.
       const local = loadFromStorage();
       const base = seedFromCache
-        ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
+        ? mergeTransactions(transactionsRef.current, local)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote).sort(
-        (a, b) => b.timestamp - a.timestamp
-      );
+      const merged = mergeTransactions(base, remote);
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
       } catch (err) {
@@ -454,15 +452,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                 <div className="flex flex-wrap items-center gap-1.5">
                   {tx.ethTxHash && isRealHash(tx.ethTxHash) && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getEtherscanUrl(tx.ethTxHash)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Etherscan"
                       >
                         <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
                         <span>Etherscan</span>
                         <ExternalLink className="h-3 w-3 opacity-70" />
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.ethTxHash}
                         hideDisplay
@@ -472,15 +472,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.stellarTxHash && isRealHash(tx.stellarTxHash) && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getStellarExplorerUrl(tx.stellarTxHash)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Stellar Expert"
                       >
                         <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
                         <span>Stellar Expert</span>
                         <ExternalLink className="h-3.5 w-3.5 opacity-70" />
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.stellarTxHash}
                         hideDisplay
@@ -551,8 +553,10 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.refundTxHash && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getRefundExplorerUrl(tx)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
                         title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
                       >
@@ -564,7 +568,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                           className="h-3.5 w-3.5"
                         />
                         <span>{getRefundNetworkLabel(tx)}</span>
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.refundTxHash}
                         hideDisplay
