@@ -113,3 +113,14 @@ export {
   type RefundTimelineInput,
   type RefundTimelineResult,
 } from "./refund-timeline.js";
+
+export {
+  buildExpiryCalendar,
+  type ExpiryCalendarDiagnostic,
+  type ExpiryCalendarDiagnosticCode,
+  type ExpiryCalendarEvent,
+  type ExpiryCalendarInput,
+  type ExpiryCalendarOrderInput,
+  type ExpiryCalendarResult,
+  type ExpiryMilestoneKind,
+} from "./expiry-calendar.js";

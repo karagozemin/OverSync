@@ -260,3 +260,57 @@ describe("runPreflightChecks", () => {
     expect(true).toBe(true);
   });
 });
+
+describe("machine-readable preflight report", () => {
+  it("projects pass/fail/skipped with stable IDs and safe remediation", async () => {
+    const { buildPreflightReport } = await import("../src/commands/preflight-report.js");
+    const report = buildPreflightReport([
+      { name: "Ethereum Resolver Address parses correctly", status: "PASS", detail: "derived address 0xabc" },
+      { name: "Ethereum network matches expected network configuration", status: "FAIL", guidance: "provider: boom SECRET" },
+      { name: "Stellar stake threshold can be read", status: "SKIPPED", guidance: "env SECRET" },
+    ]);
+    expect(report.version).toBe(1);
+    expect(report.ok).toBe(false);
+    expect(report.exitCode).toBe(1);
+    expect(report.summary).toEqual({ total: 3, passed: 1, failed: 1, skipped: 1 });
+    expect(report.checks.map((c) => [c.id, c.status])).toEqual([
+      ["ethereum-resolver-address", "pass"],
+      ["ethereum-network", "fail"],
+      ["stellar-stake-threshold", "skipped"],
+    ]);
+    expect(report.checks[0].remediation).toBeUndefined();
+    expect(report.checks[1].remediation).toContain("RPC_URL");
+    const json = JSON.stringify(report);
+    expect(json).not.toContain("SECRET");
+    expect(json).not.toContain("0xabc");
+  });
+
+  it("skipped checks alone do not fail the report", async () => {
+    const { buildPreflightReport } = await import("../src/commands/preflight-report.js");
+    const report = buildPreflightReport([
+      { name: "Stellar stake threshold can be read", status: "SKIPPED" },
+    ]);
+    expect(report.ok).toBe(true);
+    expect(report.exitCode).toBe(0);
+  });
+
+  it("subprocess emits one parseable JSON document with no diagnostic leaks", async () => {
+    const { execFile } = await import("node:child_process");
+    const { promisify } = await import("node:util");
+    const { fileURLToPath } = await import("node:url");
+    const fixture = fileURLToPath(new URL("./fixtures/preflight-json.mts", import.meta.url));
+    const tsx = fileURLToPath(new URL("../node_modules/.bin/tsx", import.meta.url));
+    let stdout = "";
+    let code = 0;
+    try {
+      ({ stdout } = await promisify(execFile)(tsx, [fixture]));
+    } catch (err: any) {
+      stdout = err.stdout;
+      code = err.code;
+    }
+    expect(code).toBe(1);
+    const report = JSON.parse(stdout);
+    expect(report.summary).toEqual({ total: 3, passed: 1, failed: 1, skipped: 1 });
+    expect(stdout).not.toContain("SECRET");
+  });
+});

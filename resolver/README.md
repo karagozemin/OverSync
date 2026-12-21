@@ -33,3 +33,18 @@ The command will output the PASS/FAIL/SKIPPED status for each check:
 * **PASS**: Check passed successfully.
 * **FAIL**: Check failed; prints actionable next steps (e.g. `Configure REGISTRY_ADDRESS`).
 * **SKIPPED**: Check was skipped due to missing configuration.
+
+### Machine-readable output
+
+Add `--json` for automation: stdout carries exactly one versioned JSON
+document (`version: 1`) with stable check IDs, `pass`/`fail`/`skipped`
+statuses kept distinct, summary counts, and static remediation hints for
+non-passing checks. Raw environment values, derived addresses, and provider
+error messages are omitted.
+
+```bash
+pnpm start preflight --json
+```
+
+Exit behavior is the same in both formats: `1` when any check fails, `0`
+otherwise — skipped checks alone do not fail the command.
