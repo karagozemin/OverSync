@@ -10,8 +10,16 @@
  * previous page, so a row inserted between two requests can never shift the
  * window the way `OFFSET` does.
  */
+import { isDirection, type Direction } from "../../persistence/orders-repo.js";
 
-export const CURSOR_VERSION = 1;
+/** Version 2 added the direction filter (`d`) to the bound scope. */
+export const CURSOR_VERSION = 2;
+
+/**
+ * Version 1 predates the direction filter, so every such cursor came from an
+ * unfiltered page. It is still accepted, but only for an unfiltered request.
+ */
+const LEGACY_CURSOR_VERSION = 1;
 
 /** `public_id` is 16 random bytes rendered as lowercase hex. */
 const PUBLIC_ID = /^[0-9a-f]{32}$/;
@@ -27,19 +35,24 @@ export interface HistoryCursor {
   user: string;
   /** The network this page of history belongs to. */
   network: string;
+  /** The direction filter of this page of history; absent when unfiltered. */
+  direction?: Direction;
 }
 
 /** The request a cursor is being checked against. */
 export interface CursorScope {
   user: string;
   network: string;
+  /** Absent when the request asks for both directions. */
+  direction?: Direction;
 }
 
 export type CursorRejection =
   | "malformed"
   | "unsupported_version"
   | "user_mismatch"
-  | "network_mismatch";
+  | "network_mismatch"
+  | "direction_mismatch";
 
 export type CursorValidation =
   | { ok: true; cursor: HistoryCursor }
@@ -66,7 +79,9 @@ export function encodeHistoryCursor(cursor: HistoryCursor): string {
     c: Math.trunc(cursor.createdAt),
     p: cursor.publicId.toLowerCase(),
     u: normaliseUser(cursor.user),
-    n: normaliseNetwork(cursor.network)
+    n: normaliseNetwork(cursor.network),
+    // Always present, so "unfiltered" is stated rather than inferred.
+    d: cursor.direction ?? null
   };
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
@@ -86,22 +101,34 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
   }
   if (typeof parsed !== "object" || parsed === null) return null;
 
-  const { v, c, p, u, n } = parsed as Record<string, unknown>;
-  if (v !== CURSOR_VERSION) return null;
+  const { v, c, p, u, n, d } = parsed as Record<string, unknown>;
+  if (v === LEGACY_CURSOR_VERSION) {
+    // Version 1 never carried a direction; one that does was not issued here.
+    if (d !== undefined) return null;
+  } else if (v !== CURSOR_VERSION || (d !== null && !isDirection(d))) {
+    return null;
+  }
   if (typeof c !== "number" || !Number.isInteger(c) || c < 0) return null;
   if (typeof p !== "string" || !PUBLIC_ID.test(p)) return null;
   if (typeof u !== "string" || u.length === 0) return null;
   if (typeof n !== "string" || !NETWORK.test(n)) return null;
 
-  return { createdAt: c, publicId: p, user: u, network: n };
+  return {
+    createdAt: c,
+    publicId: p,
+    user: u,
+    network: n,
+    ...(isDirection(d) ? { direction: d } : {})
+  };
 }
 
 /**
  * Decode a cursor *and* check it against the request it was sent with.
  *
- * A cursor is only meaningful to the user and the network it was minted for.
- * Replaying someone else's cursor would page through their orders, and
- * replaying a testnet cursor against mainnet would silently skip a page.
+ * A cursor is only meaningful to the user, network and direction filter it was
+ * minted for. Replaying someone else's cursor would page through their orders,
+ * replaying a testnet cursor against mainnet would silently skip a page, and
+ * changing the direction midstream would skip every newer matching order.
  */
 export function validateHistoryCursor(raw: unknown, scope: CursorScope): CursorValidation {
   const cursor = decodeHistoryCursor(raw);
@@ -124,6 +151,13 @@ export function validateHistoryCursor(raw: unknown, scope: CursorScope): CursorV
       ok: false,
       reason: "user_mismatch",
       message: "Cursor was issued for a different user"
+    };
+  }
+  if (cursor.direction !== scope.direction) {
+    return {
+      ok: false,
+      reason: "direction_mismatch",
+      message: "Cursor was issued for a different direction filter"
     };
   }
   return { ok: true, cursor };

@@ -49,7 +49,12 @@ export interface ChainCursor {
   /** Opaque RPC pagination cursor (Soroban), if any. */
   cursor: string | null;
 }
-export type Direction = "eth_to_xlm" | "xlm_to_eth";
+export const DIRECTIONS = ["eth_to_xlm", "xlm_to_eth"] as const;
+export type Direction = (typeof DIRECTIONS)[number];
+
+export function isDirection(value: unknown): value is Direction {
+  return DIRECTIONS.some((direction) => direction === value);
+}
 
 export interface OrderRow {
   id: number;
@@ -270,6 +275,7 @@ export class OrdersRepository {
     this.byAddress = db.prepare(`
       SELECT * FROM orders
       WHERE (src_address = :addr OR dst_address = :addr)
+        AND (:hasDirection = 0 OR direction = :direction)
         AND (
           :hasCursor = 0
           OR created_at < :cursorCreatedAt
@@ -518,15 +524,21 @@ export class OrdersRepository {
    * Pass `before` to continue from a previous page's last row. Rows strictly
    * older than that keyset are returned, so an order inserted after the first
    * page was served cannot push an already-seen order off the end.
+   *
+   * `direction` is applied in SQL, before `LIMIT`, so a page is only short
+   * when there really are no more matching orders.
    */
   async findByAddressPage(
     addr: string,
     limit: number,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    direction?: Direction
   ): Promise<OrderRow[]> {
     const rows = await this.all<OrderDbRow>(this.byAddress, {
       addr,
       limit,
+      hasDirection: direction ? 1 : 0,
+      direction: direction ?? "",
       hasCursor: before ? 1 : 0,
       cursorCreatedAt: before?.createdAt ?? 0,
       cursorPublicId: before?.publicId ?? ""
