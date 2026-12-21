@@ -200,9 +200,9 @@ contract HTLCHandler is Test {
         htlc = _htlc;
     }
 
-    function createOrder(bytes32 secret, uint64 tl) external payable {
+    function createOrder(bytes32 secret, uint64 tl) external {
         tl = uint64(bound(tl, MIN_TL, MAX_TL));
-        uint256 amount = bound(msg.value, 1, 10 ether);
+        uint256 amount = bound(uint256(secret), 1, 10 ether);
         uint256 sd     = MIN_SD;
         uint256 total  = amount + sd;
 
