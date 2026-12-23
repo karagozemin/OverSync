@@ -1,5 +1,6 @@
 import { config as dotenvConfig } from "dotenv";
 import { resolve } from "node:path";
+import { getLogger } from "./logger.js"; // Import the updated logger framework
 
 dotenvConfig({ path: resolve(process.cwd(), ".env") });
 
@@ -25,6 +26,11 @@ export interface SorobanConfig {
 export interface ResolverConfig {
   network: Network;
   pollIntervalMs: number;
+  /**
+   * Maximum size of a single JSON-RPC response read by a chain listener,
+   * enforced before the body is parsed. Default: 8 MiB.
+   */
+  maxRpcResponseBytes: number;
   coordinatorUrl: string;
   logLevel: "trace" | "debug" | "info" | "warn" | "error";
   ethereum: EthereumConfig;
@@ -32,6 +38,8 @@ export interface ResolverConfig {
 }
 
 import { resolveEthereumRpcUrl } from "./ethereum-rpc-url.js";
+import { redactUrl } from "./network-agreement.js";
+import { parseMaxResponseBytes } from "./rpc-response-limit.js";
 
 function requireEnv(name: string): string {
   const v = process.env[name];
@@ -58,9 +66,10 @@ export function loadConfig(): ResolverConfig {
 
   const isMainnet = network === "mainnet";
 
-  return {
+  const config: ResolverConfig = {
     network,
     pollIntervalMs: Number(process.env.RESOLVER_POLL_INTERVAL_MS ?? 15_000),
+    maxRpcResponseBytes: parseMaxResponseBytes(process.env.RPC_MAX_RESPONSE_BYTES),
     coordinatorUrl: process.env.COORDINATOR_URL ?? "http://localhost:3001",
     logLevel: (process.env.LOG_LEVEL as ResolverConfig["logLevel"]) ?? "info",
     ethereum: {
@@ -91,4 +100,32 @@ export function loadConfig(): ResolverConfig {
       resolverSecret: process.env.RESOLVER_STELLAR_SECRET ?? null
     }
   };
+
+  // Instantiate logger configuration context
+  const logger = getLogger(config.logLevel);
+
+  // Print startup configuration indicators safely
+  logger.info("Initializing OverSync Resolver engine instance configurations...");
+  logger.info(`Network operating target: ${config.network}`);
+  logger.info(`Coordinator upstream mapping endpoint: ${redactUrl(config.coordinatorUrl)}`);
+  logger.info(`Polling cycle state intervals: ${config.pollIntervalMs}ms`);
+
+  logger.info({
+    msg: "OverSync active module runtime mappings configuration payload",
+    runtimeConfig: {
+      network: config.network,
+      pollIntervalMs: config.pollIntervalMs,
+      ethereum: {
+        chainId: config.ethereum.chainId,
+        htlcEscrow: config.ethereum.htlcEscrow,
+        resolverRegistry: config.ethereum.resolverRegistry
+      },
+      soroban: {
+        htlc: config.soroban.htlc,
+        resolverRegistry: config.soroban.resolverRegistry
+      }
+    }
+  });
+
+  return config;
 }

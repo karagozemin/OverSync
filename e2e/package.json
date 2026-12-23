@@ -4,19 +4,31 @@
   "description": "Cross-chain differential test harness (EVM HTLCEscrow ↔ Soroban oversync-htlc). Verifies the sha256 hashlock and preimage semantics round-trip across both chain clients using the shared @oversync/sdk secret helpers.",
   "type": "module",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/karagozemin/OverSync.git",
+    "directory": "e2e"
+  },
   "scripts": {
-    "test": "vitest run",
+    "pretest": "cd ../contracts && pnpm hardhat compile",
+    "test": "pnpm --filter @oversync/contracts compile && vitest run",
     "test:watch": "vitest",
-    "load-test": "tsx load-test/harness.ts"
+    "load-test": "tsx load-test/harness.ts",
+    "check:parity": "tsx hashlock-parity.ts"
   },
   "dependencies": {
     "@oversync/sdk": "workspace:*",
-    "viem": "^2.21.0"
+    "ethers": "^6.9.0"
   },
   "devDependencies": {
     "@types/node": "^20.10.0",
+    "@viem/anvil": "^0.0.10",
     "tsx": "^4.19.0",
     "typescript": "^5.3.0",
+    "viem": "^2.31.7",
     "vitest": "^2.1.0"
+  },
+  "engines": {
+    "node": ">=22.5.0"
   }
 }

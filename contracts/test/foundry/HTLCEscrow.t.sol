@@ -65,12 +65,13 @@ contract HTLCEscrowFuzzTest is Test {
         timelockSeconds = _boundTl(timelockSeconds);
 
         bytes memory preimage = abi.encodePacked(secret);
+        uint256 orderId = htlc.nextOrderId();
         bytes32 hashlock = _hashlock(preimage);
 
         uint256 total = amount + safetyDeposit;
         vm.deal(address(this), total);
 
-        uint256 orderId = htlc.createOrder{value: total}(
+        orderId = htlc.createOrder{value: total}(
             beneficiary, refundAddr, address(0),
             amount, safetyDeposit, hashlock, timelockSeconds
         );
@@ -87,6 +88,7 @@ contract HTLCEscrowFuzzTest is Test {
     function testFuzz_claimOrder_correctPreimage(bytes32 secret, uint64 timelockSeconds) public {
         timelockSeconds = _boundTl(timelockSeconds);
         bytes memory preimage = abi.encodePacked(secret);
+        uint256 orderId = htlc.nextOrderId();
         bytes32 hashlock = _hashlock(preimage);
 
         uint256 amount = 1 ether;
@@ -95,10 +97,10 @@ contract HTLCEscrowFuzzTest is Test {
 
         address beneficiary = makeAddr("beneficiary");
         address refundAddr  = makeAddr("refund");
-        uint256 orderId = htlc.createOrder{value: amount + sd}(
+        assertEq(htlc.createOrder{value: amount + sd}(
             beneficiary, refundAddr, address(0),
             amount, sd, hashlock, timelockSeconds
-        );
+        ), orderId);
 
         // Claim from a separate EOA so the safety deposit transfer succeeds.
         address claimer = makeAddr("claimer");
@@ -114,16 +116,17 @@ contract HTLCEscrowFuzzTest is Test {
 
         bytes memory preimage      = abi.encodePacked(secret);
         bytes memory wrongPreimage = abi.encodePacked(wrongSecret);
+        uint256 orderId = htlc.nextOrderId();
         bytes32 hashlock = _hashlock(preimage);
 
         uint256 amount = 1 ether;
         uint256 sd     = MIN_SD;
         vm.deal(address(this), amount + sd);
 
-        uint256 orderId = htlc.createOrder{value: amount + sd}(
+        assertEq(htlc.createOrder{value: amount + sd}(
             makeAddr("b"), makeAddr("r"), address(0),
             amount, sd, hashlock, MIN_TL
-        );
+        ), orderId);
 
         vm.expectRevert(HTLCEscrow.InvalidPreimage.selector);
         htlc.claimOrder(orderId, wrongPreimage);
@@ -133,16 +136,17 @@ contract HTLCEscrowFuzzTest is Test {
 
     function testFuzz_refundOrder_afterExpiry(bytes32 secret, uint64 timelockSeconds) public {
         timelockSeconds = _boundTl(timelockSeconds);
+        uint256 orderId = htlc.nextOrderId();
         bytes32 hashlock = _hashlock(abi.encodePacked(secret));
 
         uint256 amount = 1 ether;
         uint256 sd     = MIN_SD;
         vm.deal(address(this), amount + sd);
 
-        uint256 orderId = htlc.createOrder{value: amount + sd}(
+        assertEq(htlc.createOrder{value: amount + sd}(
             makeAddr("b"), makeAddr("r"), address(0),
             amount, sd, hashlock, timelockSeconds
-        );
+        ), orderId);
 
         vm.warp(block.timestamp + timelockSeconds + 1);
         // Refund from a separate EOA so the safety deposit transfer succeeds.
@@ -156,16 +160,17 @@ contract HTLCEscrowFuzzTest is Test {
 
     function testFuzz_refundOrder_beforeExpiry_reverts(bytes32 secret, uint64 timelockSeconds) public {
         timelockSeconds = _boundTl(timelockSeconds);
+        uint256 orderId = htlc.nextOrderId();
         bytes32 hashlock = _hashlock(abi.encodePacked(secret));
 
         uint256 amount = 1 ether;
         uint256 sd     = MIN_SD;
         vm.deal(address(this), amount + sd);
 
-        uint256 orderId = htlc.createOrder{value: amount + sd}(
+        assertEq(htlc.createOrder{value: amount + sd}(
             makeAddr("b"), makeAddr("r"), address(0),
             amount, sd, hashlock, timelockSeconds
-        );
+        ), orderId);
 
         // still within timelock
         vm.warp(block.timestamp + timelockSeconds - 1);
@@ -290,4 +295,3 @@ contract HTLCEscrowInvariantTest is Test {
         }
     }
 }
-

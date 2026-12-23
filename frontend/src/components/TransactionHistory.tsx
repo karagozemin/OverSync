@@ -4,6 +4,8 @@ import { isTestnet } from '../config/networks';
 import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
+import HtlcReceiptCard from './HtlcReceiptCard';
+import SafeExternalLink from './SafeExternalLink';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { reconcileOrderHistory } from '../lib/orderHistory';
 import { useBackendStatus } from '../lib/useBackendStatus';
@@ -55,29 +57,9 @@ const API_BASE_URL = import.meta.env.PROD
   ? ''
   : (import.meta as any).env?.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
 
-// Hash patterns that indicate fabricated/demo data, used to filter out legacy entries
-// persisted by older builds. New entries can never match these because v2 only stores
-// real on-chain hashes returned from the coordinator.
-const KNOWN_FAKE_HASHES = new Set([
-  '0x1234567890abcdef1234567890abcdef12345678',
-  '0xabcdef1234567890abcdef1234567890abcdef12',
-  '0x9876543210fedcba9876543210fedcba98765432',
-  '0x0000000000000000000000000000000000000000000000000000000000000000',
-  '0x0000000000000000000000000000000000000000',
-]);
-
-function isRealHash(hash?: string): boolean {
-  if (!hash) return true;
-  if (KNOWN_FAKE_HASHES.has(hash)) return false;
-  if (hash.startsWith('mock_')) return false;
-  if (hash.startsWith('placeholder')) return false;
-  if (/^0x0+$/.test(hash)) return false;
-  return true;
-}
-
-function isRealTransaction(tx: Transaction): boolean {
-  return isRealHash(tx.txHash) && isRealHash(tx.ethTxHash) && isRealHash(tx.stellarTxHash);
-}
+const isTestnetTx = (tx: Transaction): boolean => {
+  return tx.networkMode === 'testnet' || (tx.networkMode === undefined && isTestnet());
+};
 
 export default function TransactionHistory({
   ethAddress,
@@ -314,6 +296,15 @@ export default function TransactionHistory({
   const getRefundNetworkLabel = (tx: Transaction): string =>
     getRefundNetwork(tx) === 'ethereum' ? 'Ethereum' : 'Stellar';
 
+  const toggleReceipt = (id: string) => {
+    setReceiptOpenIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   /**
    * A pending ETH→XLM swap is "refundable" once we have all three on-chain
    * coordinates and the order is still in pending/failed state. We do NOT
@@ -506,30 +497,40 @@ export default function TransactionHistory({
 
                 <div className="flex flex-wrap items-center gap-1.5">
                   {tx.ethTxHash && isRealHash(tx.ethTxHash) && (
-                    <a
-                      href={getEtherscanUrl(tx.ethTxHash)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
-                      title="View on Etherscan"
-                    >
-                      <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
-                      <span>Etherscan</span>
-                      <ExternalLink className="h-3 w-3 opacity-70" />
-                    </a>
+                    <div className="flex items-center gap-1">
+                      <SafeExternalLink
+                        href={getEtherscanUrl(tx.ethTxHash)}
+                        className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
+                        title="View on Etherscan"
+                      >
+                        <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
+                        <span>Etherscan</span>
+                        <ExternalLink className="h-3 w-3 opacity-70" />
+                      </SafeExternalLink>
+                      <CopyableIdentifier
+                        value={tx.ethTxHash}
+                        hideDisplay
+                        copyLabel="transaction hash"
+                      />
+                    </div>
                   )}
                   {tx.stellarTxHash && isRealHash(tx.stellarTxHash) && (
-                    <a
-                      href={getStellarExplorerUrl(tx.stellarTxHash)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
-                      title="View on Stellar Expert"
-                    >
-                      <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
-                      <span>Stellar Expert</span>
-                      <ExternalLink className="h-3 w-3 opacity-70" />
-                    </a>
+                    <div className="flex items-center gap-1">
+                      <SafeExternalLink
+                        href={getStellarExplorerUrl(tx.stellarTxHash)}
+                        className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
+                        title="View on Stellar Expert"
+                      >
+                        <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
+                        <span>Stellar Expert</span>
+                        <ExternalLink className="h-3.5 w-3.5 opacity-70" />
+                      </SafeExternalLink>
+                      <CopyableIdentifier
+                        value={tx.stellarTxHash}
+                        hideDisplay
+                        copyLabel="transaction hash"
+                      />
+                    </div>
                   )}
                 </div>
               </div>
@@ -569,23 +570,51 @@ export default function TransactionHistory({
                   />
                 </div>
                 <div className="flex items-center gap-2">
-                  {tx.refundTxHash && (
-                    <a
-                      href={getRefundExplorerUrl(tx)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
-                      title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
+                  {isTestnetTx(tx) && (
+                    <button
+                      onClick={() => toggleExpandTx(tx.id, tx.status === 'pending')}
+                      className={`flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        isTxExpanded(tx)
+                          ? 'border-cyan-300 bg-cyan-500/20 text-cyan-200'
+                          : 'border-white/10 bg-white/[0.045] text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                      }`}
                     >
-                      <Undo2 className="h-3.5 w-3.5" />
-                      <span>Refunded · view on</span>
-                      <img
-                        src={getRefundNetwork(tx) === 'ethereum' ? '/images/eth.png' : '/images/xlm.png'}
-                        alt={getRefundNetworkLabel(tx)}
-                        className="h-3.5 w-3.5"
+                      <Clock className="h-3.5 w-3.5" />
+                      <span>{isTxExpanded(tx) ? 'Hide Timeline' : 'Show Timeline'}</span>
+                    </button>
+                  )}
+                  {(tx.status === 'completed' || tx.status === 'cancelled' || tx.status === 'failed') && (
+                    <button
+                      onClick={() => toggleReceipt(tx.id)}
+                      className="flex items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.045] px-3 py-1.5 text-xs font-semibold text-slate-300 transition-colors hover:bg-white/[0.08] hover:text-white"
+                      title="View HTLC settlement receipt"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      {receiptOpenIds.has(tx.id) ? 'Hide Receipt' : 'Receipt'}
+                    </button>
+                  )}
+                  {tx.refundTxHash && (
+                    <div className="flex items-center gap-1">
+                      <SafeExternalLink
+                        href={getRefundExplorerUrl(tx)}
+                        className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
+                        title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                        <span>Refunded · view on</span>
+                        <img
+                          src={getRefundNetwork(tx) === 'ethereum' ? '/images/eth.png' : '/images/xlm.png'}
+                          alt={getRefundNetworkLabel(tx)}
+                          className="h-3.5 w-3.5"
+                        />
+                        <span>{getRefundNetworkLabel(tx)}</span>
+                      </SafeExternalLink>
+                      <CopyableIdentifier
+                        value={tx.refundTxHash}
+                        hideDisplay
+                        copyLabel="transaction hash"
                       />
-                      <span>{getRefundNetworkLabel(tx)}</span>
-                    </a>
+                    </div>
                   )}
                   {canRefund(tx) && (
                     <button
@@ -619,14 +648,50 @@ export default function TransactionHistory({
                   timelockUnixSeconds: tx.timelockUnixSeconds,
                 })}
               />
+
+              {isTestnetTx(tx) && isTxExpanded(tx) && (
+                <HtlcTimeline tx={tx} />
+              )}
+              {receiptOpenIds.has(tx.id) && (
+                <HtlcReceiptCard
+                  receipt={buildHtlcReceipt({
+                    orderId: tx.onChainOrderId || tx.id,
+                    direction: tx.direction,
+                    amount: tx.amount,
+                    fromToken: tx.fromToken,
+                    toToken: tx.toToken,
+                    estimatedAmount: tx.estimatedAmount,
+                    status: tx.status,
+                    ethTxHash: tx.ethTxHash,
+                    stellarTxHash: tx.stellarTxHash,
+                    refundTxHash: tx.refundTxHash,
+                    refundNetwork: tx.refundNetwork,
+                    timelockUnixSeconds: tx.timelockUnixSeconds,
+                  })}
+                />
+              )}
             </div>
           ))
         )}
       </div>
 
+      {nextCursor && !historyError && (
+        <div className="mt-4 flex shrink-0 justify-center">
+          <button
+            onClick={() => void loadMoreFromCoordinator()}
+            disabled={isLoading}
+            className="button-hover-scale flex items-center justify-center gap-2 rounded-full border border-cyan-200/30 bg-cyan-200/[0.12] px-4 py-2 text-sm font-semibold text-cyan-50 shadow-[0_12px_34px_rgba(0,226,255,0.12)] transition hover:border-cyan-100/45 hover:bg-cyan-200/[0.18] disabled:opacity-60"
+          >
+            <ArrowRight className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
+            {isLoading ? 'Loading...' : 'Load more'}
+          </button>
+        </div>
+      )}
+
       {refundTarget && refundTarget.onChainOrderId && refundTarget.htlcContractAddress && refundTarget.timelockUnixSeconds && ethAddress && (
         <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center z-50 p-4">
           <RefundDialog
+            coordinatorOrderId={refundTarget.id}
             userAddress={ethAddress as Address}
             orderId={refundTarget.onChainOrderId}
             timelockUnixSeconds={refundTarget.timelockUnixSeconds}

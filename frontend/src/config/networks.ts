@@ -129,6 +129,13 @@ export const STELLAR_NETWORKS: Record<string, StellarNetworkConfig> = {
   },
 };
 
+export const STELLAR_MAINNET_PASSPHRASE = STELLAR_NETWORKS.mainnet.networkPassphrase;
+export const STELLAR_TESTNET_PASSPHRASE = STELLAR_NETWORKS.testnet.networkPassphrase;
+
+export function getExpectedStellarPassphrase(mode: AppNetworkMode): string {
+  return mode === 'mainnet' ? STELLAR_MAINNET_PASSPHRASE : STELLAR_TESTNET_PASSPHRASE;
+}
+
 export const CONTRACT_ADDRESSES = {
   ethereum: {
     mainnet: {
@@ -139,7 +146,7 @@ export const CONTRACT_ADDRESSES = {
     sepolia: {
       htlcBridge: '0x3f344ACDd17a0c4D21096da895152820f595dc8A',
       escrowFactory: '0x6c3818E074d891F1FBB3A75913e4BDe87BcF1123',
-      testToken: '0x677afcB4A57a938A74a1A76a93913dE4Db3e5C63',
+      testToken: '0xa0b86a33e6417c4fd30ad9d05d6b9b7cd6dd11b',
     },
   },
   stellar: {

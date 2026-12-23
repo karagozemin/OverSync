@@ -1,20 +1,38 @@
 import { useState } from 'react';
 import { useToast } from './Toast';
 import { getFaucets, isTestnet } from '../config/networks';
+import SafeExternalLink from './SafeExternalLink';
+
+export function walletIsConfiguredTestnet(walletNetwork: string | null | undefined): boolean {
+  return walletNetwork === 'testnet';
+}
+
+/** Rebuilds nothing unless the wallet is still on the configured testnet. */
+export function buildFaucetPayment<T>(walletNetwork: string | null | undefined, build: () => T): T | null {
+  if (!walletIsConfiguredTestnet(walletNetwork)) return null;
+  return build();
+}
 
 interface TestnetFaucetProps {
   ethAddress?: string;
   stellarAddress?: string;
+  walletNetwork?: string;
+  buildPayment?: () => { amount: string };
 }
 
-export default function TestnetFaucet({ ethAddress, stellarAddress }: TestnetFaucetProps) {
+export default function TestnetFaucet({ ethAddress, stellarAddress, walletNetwork, buildPayment }: TestnetFaucetProps) {
   const [isOpen, setIsOpen] = useState(false);
   const toast = useToast();
+  const network = walletNetwork ?? (isTestnet() ? 'testnet' : 'mainnet');
 
-  // Only show faucets on testnet
-  if (!isTestnet()) {
+  if (!walletIsConfiguredTestnet(network)) {
     return null;
   }
+
+  const requestFunding = () => {
+    const current = walletNetwork ?? (isTestnet() ? 'testnet' : 'mainnet');
+    buildFaucetPayment(current, () => buildPayment?.() ?? { amount: '1' });
+  };
 
   const faucetConfig = getFaucets();
   const faucets = [
@@ -50,6 +68,9 @@ export default function TestnetFaucet({ ethAddress, stellarAddress }: TestnetFau
       {isOpen && (
         <div className="absolute right-0 z-[100] mt-2 w-80 rounded-xl border border-cyan-200/20 bg-[#070b1c]/95 p-4 shadow-2xl backdrop-blur-xl">
           <h3 className="text-white font-semibold mb-4">Get Testnet Tokens</h3>
+          <button type="button" onClick={requestFunding} className="mb-3 text-sm text-cyan-100">
+            Request testnet funding
+          </button>
 
           {/* Connected Addresses */}
           {(ethAddress || stellarAddress) && (
@@ -101,11 +122,9 @@ export default function TestnetFaucet({ ethAddress, stellarAddress }: TestnetFau
             <h4 className="text-sm text-gray-400">Available Faucets</h4>
             
             {faucets.map((faucet, index) => (
-              <a 
+              <SafeExternalLink
                 key={index}
                 href={faucet.url}
-                target="_blank"
-                rel="noopener noreferrer"
                 className="flex items-center justify-between bg-white/5 hover:bg-white/10 rounded-lg p-3 border border-white/10 transition-colors"
               >
                 <div className="flex items-center gap-3">
@@ -118,7 +137,7 @@ export default function TestnetFaucet({ ethAddress, stellarAddress }: TestnetFau
                 <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
                 </svg>
-              </a>
+              </SafeExternalLink>
             ))}
           </div>
 

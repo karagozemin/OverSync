@@ -19,7 +19,7 @@ function generateUUID(): string {
 interface WebSocket {
   readyState: number;
   send(data: string): void;
-  close(): void;
+  close(code?: number, reason?: string): void;
   terminate(): void;
   ping(): void;
   on(event: string, callback: (...args: any[]) => void): void;
@@ -28,6 +28,189 @@ interface WebSocket {
 interface WebSocketServer {
   on(event: string, callback: (...args: any[]) => void): void;
   close(callback?: () => void): void;
+}
+
+// ---------------------------------------------------------------------------
+// Origin policy — mirrors coordinator/src/server/cors.ts
+// ---------------------------------------------------------------------------
+
+/** Same default as the coordinator's `corsOrigins` config. */
+export const DEFAULT_ALLOWED_ORIGINS =
+  'http://localhost:3000,http://localhost:5173,http://127.0.0.1:3000,http://127.0.0.1:5173';
+
+/** WebSocket close code for a policy violation (RFC 6455 §7.4.1). */
+export const WS_POLICY_VIOLATION = 1008;
+
+export const WS_HEARTBEAT_TIMEOUT_CODE = 4001;
+export const WS_PING_INTERVAL_MS = 30_000;
+export const WS_IDLE_TIMEOUT_MS = 60_000;
+export const WS_CLOSE_GRACE_MS = 5_000;
+
+/**
+ * Maximum number of event subscriptions allowed per WebSocket connection.
+ * 
+ * This limit prevents a single client from consuming unbounded memory by
+ * creating an excessive number of subscriptions. The limit applies to the
+ * combined count of event types, order filters, resolver filters, and
+ * chain filters.
+ * 
+ * Can be overridden via WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION env var.
+ * 
+ * @default 1000
+ */
+export const DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION = 1000;
+
+/**
+ * Validate and return a subscription limit as a bounded whole integer.
+ * @param value - The value to validate (number or string)
+ * @param source - Description of the source for error messages
+ * @returns Validated integer limit
+ * @throws Error if the value is not a valid bounded positive integer
+ */
+export function validateSubscriptionLimit(value: number | string | undefined, source: string): number {
+  if (value === undefined) {
+    throw new Error(`${source}: limit is required`);
+  }
+
+  let parsed: number;
+
+  if (typeof value === 'string') {
+    // For strings, validate format before parsing to prevent partial numeric values like "123abc"
+    const trimmed = value.trim();
+    
+    // Check if the string contains only digits (and optional leading + or -)
+    // This prevents parseInt from accepting "123abc" as 123
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      throw new Error(`${source}: "${value}" is not a valid integer (contains non-numeric characters)`);
+    }
+    
+    parsed = parseInt(trimmed, 10);
+  } else {
+    parsed = value;
+  }
+
+  // Check if it's a valid number
+  if (isNaN(parsed)) {
+    throw new Error(`${source}: "${value}" is not a valid number`);
+  }
+
+  // Check if it's a whole integer (no decimals)
+  if (!Number.isInteger(parsed)) {
+    throw new Error(`${source}: "${value}" must be a whole integer (no decimals)`);
+  }
+
+  // Check if it's positive
+  if (parsed < 1) {
+    throw new Error(`${source}: "${parsed}" must be a positive integer (at least 1)`);
+  }
+
+  // Check if it's within safe integer bounds
+  if (!Number.isSafeInteger(parsed)) {
+    throw new Error(`${source}: "${parsed}" exceeds safe integer bounds (max ${Number.MAX_SAFE_INTEGER})`);
+  }
+
+  // Check reasonable upper bound (prevent absurd values)
+  const MAX_REASONABLE_LIMIT = 1_000_000;
+  if (parsed > MAX_REASONABLE_LIMIT) {
+    throw new Error(`${source}: "${parsed}" exceeds reasonable limit (max ${MAX_REASONABLE_LIMIT})`);
+  }
+
+  return parsed;
+}
+
+/**
+ * Parse the max subscriptions limit from environment or use default.
+ */
+export function getMaxSubscriptionsPerConnection(env: NodeJS.ProcessEnv = process.env): number {
+  const configured = env.WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION;
+  if (!configured) return DEFAULT_MAX_SUBSCRIPTIONS_PER_CONNECTION;
+  
+  try {
+    return validateSubscriptionLimit(configured, 'WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION');
+  } catch (error) {
+    throw new Error(`Invalid WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/**
+ * Parse a comma-separated origin allowlist exactly like the coordinator's
+ * `parseCorsOrigins`, so the socket and the HTTP API admit the same set.
+ */
+export function parseAllowedOrigins(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const origins = trimmed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const origin of origins) {
+    if (origin !== '*') {
+      try {
+        new URL(origin);
+      } catch {
+        throw new Error(`Invalid CORS origin: "${origin}".`);
+      }
+    }
+  }
+  return origins;
+}
+
+/** Read the allowlist from the same env vars the coordinator uses. */
+export function allowedOriginsFromEnv(env: NodeJS.ProcessEnv = process.env): string[] {
+  return parseAllowedOrigins(env.COORDINATOR_CORS_ORIGINS ?? env.CORS_ORIGIN ?? DEFAULT_ALLOWED_ORIGINS);
+}
+
+/**
+ * Unlike HTTP CORS (where a missing Origin means a non-browser caller), a
+ * socket that may carry order data is only accepted with an explicit
+ * allowlisted Origin.
+ */
+export function isSocketOriginAllowed(origin: string | undefined, allowedOrigins: string[]): boolean {
+  if (!origin) return false;
+  if (allowedOrigins.includes('*')) return true;
+  return allowedOrigins.includes(origin);
+}
+
+// ---------------------------------------------------------------------------
+// Outbound redaction
+// ---------------------------------------------------------------------------
+
+/** Keys whose values must never leave the relayer on the socket. */
+const REDACTED_KEYS = new Set([
+  'secret',
+  'secrets',
+  'preimage',
+  'preimages',
+  'authorization',
+  'proxy-authorization',
+  'cookie',
+  'set-cookie'
+]);
+
+/** `scheme://user:pass@host` → `scheme://host` */
+const URL_USERINFO = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
+
+/**
+ * Deep-copy a value, dropping preimages/secrets and auth headers and
+ * stripping userinfo from any URL string. Order ids, hashes and status
+ * are kept untouched.
+ */
+export function redactOutbound<T>(value: T): T {
+  return redactValue(value, new WeakSet()) as T;
+}
+
+function redactValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (typeof value === 'string') return value.replace(URL_USERINFO, '$1');
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return undefined;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((v) => redactValue(v, seen));
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (REDACTED_KEYS.has(key.toLowerCase())) continue;
+    out[key] = redactValue(v, seen);
+  }
+  return out;
 }
 
 // 1inch Fusion+ compliant event types
@@ -160,12 +343,94 @@ export class FusionWebSocketServer extends EventEmitter {
   private eventHistory: EventRecord[] = [];
   private readonly MAX_HISTORY_SIZE = 1000;
   private pingInterval: NodeJS.Timeout | null = null;
-  private readonly PING_INTERVAL = 30000; // 30 seconds
+  private readonly closeTimers = new Map<WebSocket, NodeJS.Timeout>();
   private isRunning = false;
+  private readonly allowedOrigins: string[];
+  private readonly maxSubscriptionsPerConnection: number;
 
-  constructor(private port: number = 3002) {
+  constructor(
+    private port: number = 3002,
+    allowedOrigins: string[] = allowedOriginsFromEnv(),
+    maxSubscriptionsPerConnection?: number
+  ) {
     super();
     this.httpServer = createServer();
+    this.allowedOrigins = allowedOrigins;
+    
+    // Validate constructor-provided limit if present
+    if (maxSubscriptionsPerConnection !== undefined) {
+      this.maxSubscriptionsPerConnection = validateSubscriptionLimit(
+        maxSubscriptionsPerConnection,
+        'Constructor maxSubscriptionsPerConnection'
+      );
+    } else {
+      this.maxSubscriptionsPerConnection = getMaxSubscriptionsPerConnection();
+    }
+  }
+
+  /**
+   * Admit a new socket. The connection is closed with 1008 before it is
+   * registered (and therefore before any order message) when the Origin
+   * header is missing or not on the coordinator CORS allowlist.
+   *
+   * Returns the registered client, or `null` when the socket was refused.
+   */
+  handleConnection(
+    socket: WebSocket,
+    request: { headers: Record<string, string | string[] | undefined>; socket?: { remoteAddress?: string } }
+  ): WebSocketClient | null {
+    const rawOrigin = request.headers['origin'];
+    const origin = Array.isArray(rawOrigin) ? undefined : rawOrigin;
+    if (!isSocketOriginAllowed(origin, this.allowedOrigins)) {
+      socket.close(WS_POLICY_VIOLATION, 'origin not allowed');
+      return null;
+    }
+
+    const userAgent = request.headers['user-agent'];
+    const client: WebSocketClient = {
+      id: generateUUID(),
+      socket,
+      subscriptions: new Set(),
+      orderFilters: new Set(),
+      resolverFilters: new Set(),
+      chainFilters: new Set(),
+      lastPing: Date.now(),
+      isAlive: true,
+      metadata: {
+        userAgent: Array.isArray(userAgent) ? userAgent[0] : userAgent,
+        ip: request.socket?.remoteAddress,
+        connectedAt: Date.now()
+      }
+    };
+    this.clients.set(client.id, client);
+    this.startPingInterval();
+
+    socket.on('message', (raw: unknown) => {
+      if (!this.clients.has(client.id)) return;
+      let message: WebSocketMessage;
+      try {
+        message = JSON.parse(String(raw));
+      } catch {
+        this.sendError(client, -32700, 'Parse error');
+        return;
+      }
+      this.handleClientMessage(client, message);
+    });
+    socket.on('pong', () => {
+      client.isAlive = true;
+      client.lastPing = Date.now();
+    });
+    socket.on('close', () => {
+      this.clearCloseTimer(socket);
+      this.detachClient(client);
+    });
+    socket.on('error', () => {
+      this.clearCloseTimer(socket);
+      this.detachClient(client);
+      if (socket.readyState !== 3) socket.terminate();
+    });
+
+    return client;
   }
 
   /**
@@ -176,7 +441,6 @@ export class FusionWebSocketServer extends EventEmitter {
       try {
         this.httpServer.listen(this.port, () => {
           console.log(`🌐 WebSocket server started on port ${this.port}`);
-          this.startPingInterval();
           resolve();
         });
       } catch (error) {
@@ -190,15 +454,12 @@ export class FusionWebSocketServer extends EventEmitter {
    */
   stop(): Promise<void> {
     return new Promise((resolve) => {
-      if (this.pingInterval) {
-        clearInterval(this.pingInterval);
-        this.pingInterval = null;
+      this.stopPingInterval();
+      for (const socket of this.closeTimers.keys()) {
+        this.clearCloseTimer(socket);
+        socket.terminate();
       }
-
-      // Close all client connections
-      this.clients.forEach(client => {
-        client.socket.close();
-      });
+      this.clients.forEach(client => client.socket.terminate());
       this.clients.clear();
 
       this.httpServer.close(() => {
@@ -220,7 +481,7 @@ export class FusionWebSocketServer extends EventEmitter {
   /**
    * Handle client RPC and subscription messages
    */
-  private handleClientMessage(client: WebSocketClient, message: WebSocketMessage): void {
+  handleClientMessage(client: WebSocketClient, message: WebSocketMessage): void {
     const { id, method, params } = message;
 
     if (!method) {
@@ -294,10 +555,62 @@ export class FusionWebSocketServer extends EventEmitter {
   }
 
   /**
+   * Calculate the total subscription count for a client.
+   * This includes event subscriptions and all filter types.
+   */
+  private getSubscriptionCount(client: WebSocketClient): number {
+    return (
+      client.subscriptions.size +
+      client.orderFilters.size +
+      client.resolverFilters.size +
+      client.chainFilters.size
+    );
+  }
+
+  /**
    * Handle event subscriptions
    */
   private handleSubscribe(client: WebSocketClient, id?: string, params?: any): void {
     const { events, orderHashes, resolvers, chainIds } = params || {};
+
+    // Deduplicate within the request and filter out already-subscribed items
+    // This ensures duplicates within a single request are counted only once
+    const newEvents = events && Array.isArray(events) 
+      ? Array.from(new Set(events)).filter(e => Object.values(EventType).includes(e) && !client.subscriptions.has(e))
+      : [];
+    const newOrderHashes = orderHashes && Array.isArray(orderHashes)
+      ? Array.from(new Set(orderHashes)).filter(h => !client.orderFilters.has(h))
+      : [];
+    const newResolvers = resolvers && Array.isArray(resolvers)
+      ? Array.from(new Set(resolvers)).filter(r => !client.resolverFilters.has(r))
+      : [];
+    const newChainIds = chainIds && Array.isArray(chainIds)
+      ? Array.from(new Set(chainIds)).filter(c => !client.chainFilters.has(c))
+      : [];
+
+    const currentCount = this.getSubscriptionCount(client);
+    const additionalCount = newEvents.length + newOrderHashes.length + newResolvers.length + newChainIds.length;
+    const projectedCount = currentCount + additionalCount;
+
+    // Enforce subscription limit
+    if (projectedCount > this.maxSubscriptionsPerConnection) {
+      this.sendError(
+        client,
+        -32000,
+        'Subscription limit exceeded',
+        {
+          current: currentCount,
+          requested: additionalCount,
+          limit: this.maxSubscriptionsPerConnection,
+          message: `Cannot add ${additionalCount} subscription(s). Current: ${currentCount}, Limit: ${this.maxSubscriptionsPerConnection}`
+        }
+      );
+      console.warn(
+        `⚠️ Client ${client.id} exceeded subscription limit: ` +
+        `current=${currentCount}, requested=${additionalCount}, limit=${this.maxSubscriptionsPerConnection}`
+      );
+      return;
+    }
 
     // Subscribe to events
     if (events && Array.isArray(events)) {
@@ -328,10 +641,12 @@ export class FusionWebSocketServer extends EventEmitter {
         orders: Array.from(client.orderFilters),
         resolvers: Array.from(client.resolverFilters),
         chains: Array.from(client.chainFilters)
-      }
+      },
+      subscriptionCount: this.getSubscriptionCount(client),
+      limit: this.maxSubscriptionsPerConnection
     });
 
-    console.log(`📡 Client ${client.id} subscribed to ${client.subscriptions.size} events`);
+    console.log(`📡 Client ${client.id} subscribed: count=${this.getSubscriptionCount(client)}/${this.maxSubscriptionsPerConnection}`);
   }
 
   /**
@@ -339,6 +654,7 @@ export class FusionWebSocketServer extends EventEmitter {
    */
   private handleUnsubscribe(client: WebSocketClient, id?: string, params?: any): void {
     const { events, orderHashes, resolvers, chainIds } = params || {};
+    const beforeCount = this.getSubscriptionCount(client);
 
     // Unsubscribe from events
     if (events && Array.isArray(events)) {
@@ -358,7 +674,19 @@ export class FusionWebSocketServer extends EventEmitter {
       chainIds.forEach(chainId => client.chainFilters.delete(chainId));
     }
 
-    this.sendResponse(client, id, { unsubscribed: true });
+    const afterCount = this.getSubscriptionCount(client);
+    const removed = beforeCount - afterCount;
+
+    this.sendResponse(client, id, {
+      unsubscribed: true,
+      removed,
+      subscriptionCount: afterCount,
+      limit: this.maxSubscriptionsPerConnection
+    });
+
+    if (removed > 0) {
+      console.log(`📡 Client ${client.id} unsubscribed: removed=${removed}, count=${afterCount}/${this.maxSubscriptionsPerConnection}`);
+    }
   }
 
   /**
@@ -470,11 +798,13 @@ export class FusionWebSocketServer extends EventEmitter {
   }
 
   /**
-   * Send message to client
+   * Send message to client. Every outbound frame — broadcast, RPC reply,
+   * history replay, or error — goes through here and is redacted, so a
+   * preimage, RPC userinfo, or auth header can never reach a socket.
    */
   private sendMessage(client: WebSocketClient, message: WebSocketMessage): void {
     if (client.socket.readyState === 1) { // 1 = OPEN
-      client.socket.send(JSON.stringify(message));
+      client.socket.send(JSON.stringify(redactOutbound(message)));
     }
   }
 
@@ -489,28 +819,74 @@ export class FusionWebSocketServer extends EventEmitter {
    * Send error to client
    */
   private sendError(client: WebSocketClient, code: number, message: string, data?: any): void {
-    this.sendMessage(client, {
+    const errorMessage: WebSocketMessage = {
       error: { code, message }
-    });
+    };
+    if (data !== undefined) {
+      (errorMessage.error as any).data = data;
+    }
+    this.sendMessage(client, errorMessage);
   }
 
   /**
    * Start ping interval to keep connections alive
    */
   private startPingInterval(): void {
+    if (this.pingInterval) return;
     this.pingInterval = setInterval(() => {
       this.clients.forEach(client => {
-        if (!client.isAlive) {
-          console.log(`💀 Terminating inactive client: ${client.id}`);
-          client.socket.terminate();
-          this.clients.delete(client.id);
+        if (Date.now() - client.lastPing >= WS_IDLE_TIMEOUT_MS) {
+          this.closeIdleClient(client);
           return;
         }
-
-        client.isAlive = false;
-        client.socket.ping();
+        try {
+          client.socket.ping();
+        } catch {
+          this.detachClient(client);
+          client.socket.terminate();
+        }
       });
-    }, this.PING_INTERVAL);
+    }, WS_PING_INTERVAL_MS);
+    this.pingInterval.unref();
+  }
+
+  private stopPingInterval(): void {
+    if (this.pingInterval) clearInterval(this.pingInterval);
+    this.pingInterval = null;
+  }
+
+  private detachClient(client: WebSocketClient): void {
+    if (!this.clients.delete(client.id)) return;
+    const count = this.getSubscriptionCount(client);
+    if (count > 0) {
+      console.log(`🔌 Client ${client.id} disconnected: released ${count} subscription(s)`);
+    }
+    if (this.clients.size === 0) this.stopPingInterval();
+  }
+
+  private clearCloseTimer(socket: WebSocket): void {
+    const timer = this.closeTimers.get(socket);
+    if (timer) clearTimeout(timer);
+    this.closeTimers.delete(socket);
+  }
+
+  private closeIdleClient(client: WebSocketClient): void {
+    this.detachClient(client);
+    const { socket } = client;
+    const timer = setTimeout(() => {
+      this.clearCloseTimer(socket);
+      if (socket.readyState !== 3) socket.terminate();
+    }, WS_CLOSE_GRACE_MS);
+    this.closeTimers.set(socket, timer);
+    timer.unref();
+
+    try {
+      socket.close(WS_HEARTBEAT_TIMEOUT_CODE, 'heartbeat timeout');
+      if (socket.readyState === 3) this.clearCloseTimer(socket);
+    } catch {
+      this.clearCloseTimer(socket);
+      socket.terminate();
+    }
   }
 
   // Public getters for monitoring

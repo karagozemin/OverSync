@@ -1,13 +1,21 @@
 {
   "name": "@oversync/frontend",
   "version": "1.0.0",
+  "private": true,
   "description": "Frontend interface for OverSync cross-chain token swaps",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/karagozemin/OverSync.git",
+    "directory": "frontend"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest",
+    "test:external-links": "vitest run src/components/ExternalLinkSafety.test.tsx src/components/ExternalLinkSafety.transaction.test.tsx",
+    "typecheck:external-links": "tsc --noEmit -p tsconfig.external-links.json",
     "lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "clean": "rm -rf dist"
   },
@@ -43,7 +51,7 @@
     "eslint": "^8.55.0",
     "eslint-plugin-react-hooks": "^4.6.0",
     "eslint-plugin-react-refresh": "^0.4.5",
-    "jsdom": "^29.1.1",
+    "jsdom": "^24.1.0",
     "postcss": "^8.4.32",
     "tailwindcss": "^3.3.6",
     "typescript": "^5.2.2",
@@ -57,5 +65,8 @@
     "frontend",
     "cross-chain",
     "ui"
-  ]
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  }
 }

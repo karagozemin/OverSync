@@ -1,19 +1,24 @@
 import { sha256, keccak256, toHex } from "viem";
 
+export type Hex = `0x${string}`;
+
+const MAX_ORDER_ID = (1n << 256n) - 1n;
+
 /**
- * A secret + its two-digest commitments. The Stellar/Soroban HTLC
- * verifies sha256, the Ethereum HTLCEscrow verifies both sha256 AND
- * keccak256. Storing both digests lets cross-chain code pick whichever
- * matches its target chain.
+ * A secret + its two standard digests. Cross-chain escrows use
+ * hashOrderPreimage() to bind SHA-256 to the order id; keccak256 is
+ * retained for unrelated EVM integrations.
  */
 export interface Secret {
   /** 32-byte preimage, hex-encoded with 0x prefix. */
   preimage: `0x${string}`;
-  /** sha256(preimage) — used by Soroban + EVM. */
+  /** sha256(preimage) — unbound digest, not the cross-chain order hashlock. */
   sha256: `0x${string}`;
   /** keccak256(preimage) — convention for vanilla EVM HTLCs. */
   keccak256: `0x${string}`;
 }
+
+export type SecretHashAlgorithm = "sha256" | "keccak256";
 
 function isCryptoEnvAvailable(): boolean {
   return typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function";
@@ -63,6 +68,33 @@ export function hashSecret(preimage: `0x${string}` | Uint8Array): Secret {
   };
 }
 
+/** Hash the order id's 32-byte big-endian encoding followed by the preimage. */
+export function hashOrderPreimage(orderId: bigint, preimage: Hex | Uint8Array): Hex {
+  if (orderId < 0n || orderId > MAX_ORDER_ID) {
+    throw new Error("orderId must fit in an unsigned 256-bit integer");
+  }
+
+  if (typeof preimage === "string") {
+    if (preimage === "0x") throw new Error("preimage must not be empty");
+    if (!/^0x(?:[0-9a-fA-F]{2})+$/.test(preimage)) {
+      throw new Error("preimage must be non-empty, even-length hex bytes");
+    }
+  }
+  const bytes = typeof preimage === "string" ? hexToUint8(preimage) : preimage;
+  if (bytes.length === 0) {
+    throw new Error("preimage must not be empty");
+  }
+
+  const encoded = new Uint8Array(32 + bytes.length);
+  let value = orderId;
+  for (let index = 31; index >= 0; index--) {
+    encoded[index] = Number(value & 0xffn);
+    value >>= 8n;
+  }
+  encoded.set(bytes, 32);
+  return sha256(toHex(encoded));
+}
+
 /**
  * Decide whether `preimage` matches one of the digests in `expected`.
  * Returns the matched digest type, or null if neither matches.
@@ -70,11 +102,31 @@ export function hashSecret(preimage: `0x${string}` | Uint8Array): Secret {
 export function verifyPreimage(
   preimage: `0x${string}`,
   expected: `0x${string}`
-): "sha256" | "keccak256" | null {
+): SecretHashAlgorithm | null {
+  assertValidSecretFormat(preimage, "preimage");
+  assertValidSecretFormat(expected, "hashlock");
   const s = hashSecret(preimage);
   if (s.sha256 === expected) return "sha256";
   if (s.keccak256 === expected) return "keccak256";
   return null;
+}
+
+/**
+ * Validate both sides of an HTLC commitment before any chain call. Returning
+ * the matched algorithm makes the proof explicit to callers and avoids
+ * silently accepting a correctly sized but unrelated preimage.
+ */
+export function assertPreimageMatchesHashlock(
+  preimage: unknown,
+  hashlock: unknown
+): SecretHashAlgorithm {
+  const checkedPreimage = assertValidSecretFormat(preimage, "preimage");
+  const checkedHashlock = assertValidSecretFormat(hashlock, "hashlock");
+  const algorithm = verifyPreimage(checkedPreimage, checkedHashlock);
+  if (!algorithm) {
+    throw new Error("preimage does not match hashlock");
+  }
+  return algorithm;
 }
 
 /**
@@ -94,6 +146,9 @@ export function assertValidSecretFormat(value: unknown, fieldName: string = "sec
   }
   if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
     throw new Error(`${fieldName} contains invalid hex characters`);
+  }
+  if (/^0+$/.test(hexPart)) {
+    throw new Error(`${fieldName} must not be all zeros`);
   }
   return value as `0x${string}`;
 }

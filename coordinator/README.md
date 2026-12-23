@@ -34,8 +34,10 @@ pnpm install
 pnpm dev
 ```
 
-By default the coordinator listens on `:3001` and writes to
-`./oversync.db`. Override with env vars (see `env.example`).
+By default the coordinator listens on `:3001` and creates a local SQLite file
+at `./oversync.db` when it starts if `DATABASE_URL` points at a SQLite file.
+The runtime database is created on demand and is not tracked in Git.
+Override the location with env vars (see `env.example`).
 
 ## Architecture
 
@@ -75,12 +77,51 @@ The coordinator stores order state in a local database. Two database engines are
 ### SQLite (Local Development - Default)
 
 We use Node's built-in `node:sqlite` driver — no native addons, no
-build step. By default, the coordinator writes to `./oversync.db` in the working directory.
+build step. If `DATABASE_URL` points at a SQLite file, the coordinator creates
+that file automatically on startup; it is local runtime state, not a committed
+artifact.
 
 ```bash
 pnpm dev
-# Writes to ./oversync.db (file:./oversync.db)
+# Creates ./oversync.db on first startup if DATABASE_URL is unset or set to a SQLite path
 ```
+
+#### Busy timeout
+
+SQLite allows only one writer at a time. Each coordinator connection sets a
+bounded `busy_timeout` so a short lock (`VACUUM`, a backup, another process on
+the same file) is waited out, while a stuck writer cannot block a request
+forever. The default is **5000 ms** and can be overridden with
+`COORDINATOR_SQLITE_BUSY_TIMEOUT_MS`; values must be integers between **0** and
+**60000**, and an invalid value fails startup. `0` fails immediately instead of
+waiting. When the timeout expires the driver's `SQLITE_BUSY` error is replaced
+with `503 storage_unavailable` (`"Storage is temporarily unavailable"`) so the
+API does not leak the database path or lock details. PostgreSQL URLs ignore
+this setting.
+
+#### File permissions
+
+The database contains order state, so the coordinator creates it with
+owner-only permissions (`0600`) and tightens an existing database when it is
+opened. The same mode is applied to SQLite's `-wal`, `-shm` and `-journal`
+sidecars when they exist; sidecars SQLite creates later inherit the database
+file's mode. Permission changes happen before the schema or any order data is
+written, and a failure to apply them aborts startup rather than continuing
+with a readable database. `:memory:` databases are skipped.
+
+Platform behavior:
+
+- **Linux / macOS (POSIX):** `0600` is enforced as Unix file permissions. The
+  coordinator must run as the account that owns the database file; a deployment
+  that runs it as another user will fail to open or chmod the file.
+- **Windows:** Node's `chmod` only toggles the read-only attribute; it does not
+  grant or revoke entries in the file's NTFS ACL. On NTFS the file therefore
+  inherits the directory/service-account ACL rather than the POSIX owner bits.
+  Run the coordinator under a dedicated service account whose profile directory
+  is not accessible to other local users, and keep the database outside shared
+  folders. FAT/exFAT volumes do not support these protections.
+- **Containers:** mount the database on a volume with a private directory mode;
+  file modes on bind mounts are controlled by the host filesystem.
 
 ### PostgreSQL (Production)
 
@@ -94,6 +135,22 @@ DATABASE_URL=postgresql://user:password@localhost:5432/oversync pnpm start
 The schema in `coordinator/migrations/` is applied automatically on startup.
 All migrations are idempotent, so it's safe to run the coordinator against
 an existing database.
+
+## Restart safety (cursors and replay)
+
+The coordinator persists the last fully processed Ethereum block and Soroban
+ledger in `chain_cursors`, together with a `network_id` (`ethereum:<chainId>`
+or the Stellar network passphrase). Applied claim/refund events are recorded in
+`processed_chain_events`.
+
+- On startup each listener resumes from its saved cursor. Ethereum re-reads
+  from the saved block (inclusive); already-applied events are skipped, so the
+  last log is never claimed or refunded twice.
+- Order transition first, then the event is marked processed, then the cursor
+  advances. A crash between any two steps only causes redelivery, which is a no-op.
+- A cursor saved for a different network (for example testnet vs mainnet) makes
+  startup fail with `CursorMismatchError` instead of replaying the wrong chain.
+- Tests use fixture events only (`test/chain-events.test.ts`); no live RPC.
 
 ## Tests
 
@@ -144,3 +201,70 @@ docker stop oversync-postgres && docker rm oversync-postgres
 
 The schema migrations in `coordinator/migrations/` are applied automatically
 on startup, making it easy to manage database versions.
+
+## Demo Fixtures
+
+For local development and investor walkthroughs, the coordinator can seed
+non-sensitive demo orders across all HTLC lifecycle states. This makes the
+UI presentable without requiring fresh testnet orders.
+
+### Enabling fixture mode
+
+```bash
+COORDINATOR_DEMO_FIXTURES=true pnpm dev
+```
+
+Or set `COORDINATOR_DEMO_FIXTURES=true` in your `.env` file.
+
+Fixture mode is **opt-in and disabled by default**. It never activates in
+production unless explicitly configured. The env-var preprocessor rejects
+accidental truthy strings — only `"true"`, `"1"`, `"yes"`, and `"on"`
+(case-insensitive) enable it.
+
+### What gets seeded
+
+Six demo orders are created on startup with deterministic fake addresses
+and a recognizable `demo-*` public ID prefix:
+
+| publicId | status | direction | Shows in UI as |
+|---|---|---|---|
+| `demo-announced-001` | announced | eth→xlm | Created |
+| `demo-src-locked-001` | src_locked | xlm→eth | Locked (source) |
+| `demo-dst-locked-001` | dst_locked | eth→xlm | Locked (both sides) |
+| `demo-completed-001` | completed | eth→xlm | Claimed |
+| `demo-refunded-001` | refunded | xlm→eth | Refunded |
+| `demo-expired-001` | expired | eth→xlm | Expired |
+
+All fixture rows are flagged with `fixture = 1` in the database and are
+returned by the existing order APIs (`GET /api/orders/:id`,
+`GET /api/orders/history`, `GET /api/orders/snapshot`, etc.). Transition
+events are recorded so the UI can display the state history.
+
+Fixture data contains **no real secrets, preimages, or private keys**.
+
+### Removing fixture data
+
+Fixture orders can be removed in two ways:
+
+**1. Delete the generated SQLite file (SQLite — local dev)**
+
+```bash
+rm -f ./oversync.db
+```
+
+The coordinator recreates the file and schema on the next startup.
+
+**2. Use the remove-fixtures script (any database engine)**
+
+```bash
+pnpm fixtures:remove
+```
+
+This connects to your configured `DATABASE_URL` and deletes all rows where
+`fixture = 1`, leaving real orders untouched. The script is idempotent —
+running it when no fixtures exist is a safe no-op.
+
+> **Note:** Setting `COORDINATOR_DEMO_FIXTURES=false` (or unsetting it)
+> does **not** remove existing fixtures from the database. It only prevents
+> new fixtures from being seeded on next startup. Use one of the removal
+> methods above to clean up.

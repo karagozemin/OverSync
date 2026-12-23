@@ -1,19 +1,91 @@
 import { createPublicClient, http, parseAbi, type Address } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { sepolia, mainnet } from "viem/chains";
-import { rpc, Contract, Keypair, TransactionBuilder, Networks, nativeToScVal } from "@stellar/stellar-sdk";
-import { loadConfig } from "../config.js";
+import { rpc, Contract, Keypair, TransactionBuilder, nativeToScVal, scValToNative } from "@stellar/stellar-sdk";
+import { loadConfig, type ResolverConfig } from "../config.js";
 import { getLogger } from "../logger.js";
 
 const REGISTRY_ABI = parseAbi([
   "function isActive(address resolver) view returns (bool)"
 ]);
+const ESCROW_ABI = parseAbi([
+  "function resolverRegistry() view returns (address)"
+]);
+
+/** Verify that each configured HTLC is bound to the registry this resolver uses. */
+export async function checkDeploymentAddresses(cfg: ResolverConfig): Promise<void> {
+  if (!cfg.ethereum.htlcEscrow) throw new Error("ETH_HTLC_ESCROW is not configured");
+  if (!cfg.ethereum.resolverRegistry) throw new Error("ETH_RESOLVER_REGISTRY is not configured");
+  if (!cfg.soroban.htlc) throw new Error("SOROBAN_HTLC is not configured");
+  if (!cfg.soroban.resolverRegistry) throw new Error("SOROBAN_RESOLVER_REGISTRY is not configured");
+  if (!cfg.soroban.resolverSecret) throw new Error("RESOLVER_STELLAR_SECRET is not configured");
+
+  let ethereumRegistry: Address;
+  try {
+    const chain = cfg.ethereum.chainId === 1 ? mainnet : sepolia;
+    const client = createPublicClient({ chain, transport: http(cfg.ethereum.rpcUrl) });
+    ethereumRegistry = await client.readContract({
+      address: cfg.ethereum.htlcEscrow,
+      abi: ESCROW_ABI,
+      functionName: "resolverRegistry"
+    });
+  } catch {
+    throw new Error("Could not read ETH_HTLC_ESCROW resolverRegistry");
+  }
+
+  let sorobanRegistry: unknown;
+  try {
+    const server = new rpc.Server(cfg.soroban.rpcUrl, { allowHttp: cfg.soroban.rpcUrl.startsWith("http://") });
+    const contract = new Contract(cfg.soroban.htlc);
+    const source = await server.getAccount(Keypair.fromSecret(cfg.soroban.resolverSecret).publicKey());
+    const tx = new TransactionBuilder(source, {
+      fee: "100",
+      networkPassphrase: cfg.soroban.networkPassphrase
+    })
+      .addOperation(contract.call("resolver_registry"))
+      .setTimeout(30)
+      .build();
+    const sim = await server.simulateTransaction(tx);
+    if (rpc.Api.isSimulationError(sim) || !sim.result?.retval) {
+      throw new Error("Simulation failed");
+    }
+    sorobanRegistry = scValToNative(sim.result.retval);
+  } catch {
+    throw new Error("Could not read SOROBAN_HTLC resolver_registry");
+  }
+
+  const mismatches: string[] = [];
+  if (ethereumRegistry.toLowerCase() !== cfg.ethereum.resolverRegistry.toLowerCase()) {
+    mismatches.push("ETH_RESOLVER_REGISTRY disagrees with ETH_HTLC_ESCROW");
+  }
+  if (sorobanRegistry !== cfg.soroban.resolverRegistry) {
+    mismatches.push("SOROBAN_RESOLVER_REGISTRY disagrees with SOROBAN_HTLC");
+  }
+  if (mismatches.length) throw new Error(mismatches.join("; "));
+}
 
 export type CheckResult = {
   chain: string;
   configured: boolean;
   active: boolean | "unknown";
   reason?: string;
+};
+
+export type JsonNetworkResult = {
+  chain: string;
+  configured: boolean;
+  rpcReachable: boolean;
+  registryConfigured: boolean;
+  resolverAddress: string | null;
+  active: boolean | "unknown";
+  warnings: string[];
+};
+
+export type JsonCheckOutput = {
+  generatedAt: string;
+  networks: JsonNetworkResult[];
+  warnings: string[];
+  status: "healthy" | "degraded" | "error";
 };
 
 export async function checkPreflight(): Promise<CheckResult[]> {
@@ -100,10 +172,86 @@ export async function checkPreflight(): Promise<CheckResult[]> {
   return results;
 }
 
-export async function checkCommand(): Promise<void> {
+function deriveResolverAddress(config: ResolverConfig): { ethereum: string | null; soroban: string | null } {
+  let ethAddr: string | null = null;
+  let sorobanAddr: string | null = null;
+
+  if (config.ethereum.resolverPrivateKey) {
+    try {
+      const account = privateKeyToAccount(config.ethereum.resolverPrivateKey);
+      ethAddr = account.address;
+    } catch {
+      // Cannot derive address; skip
+    }
+  }
+
+  if (config.soroban.resolverSecret) {
+    try {
+      const kp = Keypair.fromSecret(config.soroban.resolverSecret);
+      sorobanAddr = kp.publicKey();
+    } catch {
+      // Cannot derive address; skip
+    }
+  }
+
+  return { ethereum: ethAddr, soroban: sorobanAddr };
+}
+
+export function buildJsonOutput(results: CheckResult[], config: ResolverConfig): JsonCheckOutput {
+  const addresses = deriveResolverAddress(config);
+  const globalWarnings: string[] = [];
+  const networks: JsonNetworkResult[] = [];
+
+  for (const r of results) {
+    const networkWarnings: string[] = [];
+
+    if (!r.configured) {
+      networkWarnings.push(r.reason || "Not configured");
+    } else if (r.active === "unknown") {
+      if (r.reason) networkWarnings.push(r.reason);
+    } else if (r.active === false) {
+      networkWarnings.push("Resolver is not active. May need to stake/register.");
+    }
+
+    globalWarnings.push(...networkWarnings);
+
+    const addr = r.chain === "ethereum" ? addresses.ethereum : addresses.soroban;
+
+    networks.push({
+      chain: r.chain,
+      configured: r.configured,
+      rpcReachable: r.configured && r.active !== "unknown",
+      registryConfigured: r.configured,
+      resolverAddress: addr,
+      active: r.active,
+      warnings: networkWarnings,
+    });
+  }
+
+  let status: JsonCheckOutput["status"] = "healthy";
+  for (const n of networks) {
+    if (!n.configured) { status = "error"; break; }
+    if (n.active === false || n.active === "unknown") { status = "degraded"; }
+  }
+
+  return {
+    generatedAt: new Date().toISOString(),
+    networks,
+    warnings: globalWarnings,
+    status,
+  };
+}
+
+export async function checkCommand(options?: { json?: boolean }): Promise<void> {
+  if (options?.json) {
+    await checkCommandJson();
+    return;
+  }
+
   const cfg = loadConfig();
   const log = getLogger(cfg.logLevel);
   log.info("Running resolver preflight checks...");
+  await checkDeploymentAddresses(cfg);
   const results = await checkPreflight();
 
   for (const r of results) {
@@ -116,5 +264,24 @@ export async function checkCommand(): Promise<void> {
     } else {
       log.info({ chain: r.chain }, "Resolver is ACTIVE.");
     }
+  }
+}
+
+async function checkCommandJson(): Promise<void> {
+  try {
+    const cfg = loadConfig();
+    await checkDeploymentAddresses(cfg);
+    const results = await checkPreflight();
+    const output = buildJsonOutput(results, cfg);
+    console.log(JSON.stringify(output, null, 2));
+    process.exit(output.status === "healthy" ? 0 : output.status === "degraded" ? 1 : 2);
+  } catch (err: any) {
+    console.log(JSON.stringify({
+      generatedAt: new Date().toISOString(),
+      networks: [],
+      warnings: [`Fatal error: ${err.message || String(err)}`],
+      status: "error",
+    }, null, 2));
+    process.exit(2);
   }
 }
