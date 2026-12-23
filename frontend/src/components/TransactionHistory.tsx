@@ -1,11 +1,14 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Clock, CheckCircle, XCircle, ArrowRight, ExternalLink, RefreshCw, Undo2 } from 'lucide-react';
 import { isTestnet } from '../config/networks';
 import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
+import { reconcileOrderHistory } from '../lib/orderHistory';
+import { useBackendStatus } from '../lib/useBackendStatus';
 import type { Address } from 'viem';
+import type { NetworkMode } from '../lib/useNetworkMode';
 
 interface Transaction {
   id: string;
@@ -42,9 +45,11 @@ interface Transaction {
 interface TransactionHistoryProps {
   ethAddress?: string;
   stellarAddress?: string;
+  networkMode?: NetworkMode;
 }
 
 const STORAGE_KEY = 'oversync_transactions_v2';
+const ACCOUNT_STORAGE_PREFIX = `${STORAGE_KEY}:account:`;
 const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
@@ -74,62 +79,161 @@ function isRealTransaction(tx: Transaction): boolean {
   return isRealHash(tx.txHash) && isRealHash(tx.ethTxHash) && isRealHash(tx.stellarTxHash);
 }
 
-export default function TransactionHistory({ ethAddress, stellarAddress }: TransactionHistoryProps) {
-  const [transactions, setTransactions] = useState<Transaction[]>([]);
+export default function TransactionHistory({
+  ethAddress,
+  stellarAddress,
+  networkMode = isTestnet() ? 'testnet' : 'mainnet',
+}: TransactionHistoryProps) {
+  const scopeKey = [
+    networkMode,
+    ethAddress?.trim().toLowerCase() ?? '',
+    stellarAddress?.trim().toLowerCase() ?? '',
+  ].join(':');
+  const scopedStorageKey = `${ACCOUNT_STORAGE_PREFIX}${encodeURIComponent(scopeKey)}`;
+  const [snapshot, setSnapshot] = useState<{ scopeKey: string; transactions: Transaction[] }>({
+    scopeKey: '',
+    transactions: [],
+  });
   const [isLoading, setIsLoading] = useState(false);
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'cancelled'>('all');
   const [refundTarget, setRefundTarget] = useState<Transaction | null>(null);
   const [manualRefundingIds, setManualRefundingIds] = useState<Set<string>>(() => new Set());
+  const latestScopeKey = useRef(scopeKey);
+  const requestId = useRef(0);
+  const activeRequest = useRef<{ scopeKey: string; id: number; promise: Promise<void> } | null>(null);
+  latestScopeKey.current = scopeKey;
+
+  const {
+    isOnline,
+    isBackendAvailable,
+    reconnectCount,
+    markBackendAvailable,
+    markBackendUnavailable,
+  } = useBackendStatus();
+
+  const transactions = snapshot.scopeKey === scopeKey ? snapshot.transactions : [];
+  const hasAccount = Boolean(ethAddress || stellarAddress);
+  const isHistoryUnavailable =
+    hasAccount && (!isOnline || !isBackendAvailable);
 
   const loadFromStorage = useCallback((): Transaction[] => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw) as Transaction[];
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter(isRealTransaction);
-    } catch (err) {
-      console.warn('Could not parse stored transactions:', err);
-      return [];
-    }
-  }, []);
+    const readStoredTransactions = (key: string): Transaction[] => {
+      try {
+        const raw = localStorage.getItem(key);
+        if (!raw) return [];
+        const parsed = JSON.parse(raw) as Transaction[];
+        return Array.isArray(parsed) ? parsed.filter(isRealTransaction) : [];
+      } catch (err) {
+        console.warn('Could not parse stored transactions:', err);
+        return [];
+      }
+    };
 
-  const refreshFromCoordinator = useCallback(async () => {
+    const localTransactions = readStoredTransactions(STORAGE_KEY).filter((tx) => {
+      if (tx.networkMode) return tx.networkMode === networkMode;
+      const networks = `${tx.fromNetwork} ${tx.toNetwork}`.toLowerCase();
+      return networkMode === 'mainnet'
+        ? networks.includes('mainnet') && !networks.includes('testnet')
+        : networks.includes('testnet') || networks.includes('sepolia');
+    });
+    const ownedTransactions = hasAccount
+      ? localTransactions.filter((tx) => {
+          const ethMatches =
+            ethAddress && tx.ethAddress?.toLowerCase() === ethAddress.toLowerCase();
+          const stellarMatches =
+            stellarAddress &&
+            tx.stellarAddress?.toLowerCase() === stellarAddress.toLowerCase();
+          return Boolean(ethMatches || stellarMatches);
+        })
+      : localTransactions;
+
+    return reconcileOrderHistory(
+      ownedTransactions,
+      readStoredTransactions(scopedStorageKey),
+    );
+  }, [ethAddress, hasAccount, networkMode, scopedStorageKey, stellarAddress]);
+
+  const refreshFromCoordinator = useCallback((): Promise<void> => {
+    const pending = activeRequest.current;
+    if (pending?.scopeKey === scopeKey) return pending.promise;
+
     const apiBase = API_BASE_URL;
-    if (!ethAddress && !stellarAddress) {
-      setTransactions(loadFromStorage());
-      return;
-    }
-    setIsLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (ethAddress) params.set('eth', ethAddress);
-      if (stellarAddress) params.set('stellar', stellarAddress);
-      const res = await fetch(`${apiBase}/api/orders/history?${params.toString()}`);
-      if (!res.ok) throw new Error(`Coordinator returned ${res.status}`);
-      const body = await res.json();
-      const remote: Transaction[] = Array.isArray(body?.transactions)
-        ? body.transactions.filter(isRealTransaction)
-        : [];
-      const local = loadFromStorage();
-      const byId = new Map<string, Transaction>();
-      for (const tx of local) byId.set(tx.id, tx);
-      for (const tx of remote) byId.set(tx.id, tx);
-      const merged = Array.from(byId.values()).sort((a, b) => b.timestamp - a.timestamp);
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
-      setTransactions(merged);
-    } catch (err) {
-      console.warn('Coordinator history unavailable, falling back to local cache:', err);
-      setTransactions(loadFromStorage());
-    } finally {
+    if (!hasAccount) {
+      setSnapshot({ scopeKey, transactions: loadFromStorage() });
       setIsLoading(false);
+      return Promise.resolve();
     }
-  }, [ethAddress, stellarAddress, loadFromStorage]);
+
+    const currentRequestId = ++requestId.current;
+    setIsLoading(true);
+    const promise = (async () => {
+      try {
+        const params = new URLSearchParams();
+        if (ethAddress) params.set('eth', ethAddress);
+        if (stellarAddress) params.set('stellar', stellarAddress);
+        const res = await fetch(`${apiBase}/api/orders/history?${params.toString()}`);
+        if (!res.ok) throw new Error(`Coordinator returned ${res.status}`);
+        const body = await res.json();
+
+        if (latestScopeKey.current !== scopeKey) return;
+
+        const remote: Transaction[] = Array.isArray(body?.transactions)
+          ? body.transactions.filter(isRealTransaction)
+          : [];
+        const merged = reconcileOrderHistory(
+          loadFromStorage(),
+          remote,
+        );
+        try {
+          localStorage.setItem(scopedStorageKey, JSON.stringify(merged));
+        } catch (err) {
+          console.warn('Could not save account-scoped transaction history:', err);
+        }
+        setSnapshot({ scopeKey, transactions: merged });
+        markBackendAvailable();
+      } catch (err) {
+        if (latestScopeKey.current === scopeKey) {
+          console.warn('Coordinator history unavailable; retaining the last saved account history:', err);
+          markBackendUnavailable();
+        }
+      } finally {
+        if (
+          latestScopeKey.current === scopeKey &&
+          requestId.current === currentRequestId
+        ) {
+          setIsLoading(false);
+          if (activeRequest.current?.id === currentRequestId) {
+            activeRequest.current = null;
+          }
+        }
+      }
+    })();
+
+    activeRequest.current = { scopeKey, id: currentRequestId, promise };
+    return promise;
+  }, [
+    ethAddress,
+    hasAccount,
+    loadFromStorage,
+    markBackendAvailable,
+    markBackendUnavailable,
+    scopeKey,
+    scopedStorageKey,
+    stellarAddress,
+  ]);
 
   useEffect(() => {
-    setTransactions(loadFromStorage());
-    void refreshFromCoordinator();
-  }, [loadFromStorage, refreshFromCoordinator]);
+    setSnapshot({ scopeKey, transactions: loadFromStorage() });
+    if (hasAccount && isOnline) {
+      void refreshFromCoordinator();
+    }
+  }, [hasAccount, isOnline, loadFromStorage, refreshFromCoordinator, scopeKey]);
+
+  useEffect(() => {
+    if (hasAccount && reconnectCount > 0) {
+      void refreshFromCoordinator();
+    }
+  }, [hasAccount, reconnectCount, refreshFromCoordinator]);
 
   const getStatusColor = (status: Transaction['status']) => {
     switch (status) {
@@ -243,8 +347,9 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     refundHash: string,
     refundNetwork: 'ethereum' | 'stellar'
   ) => {
-    setTransactions((prev) => {
-      const next = prev.map((tx) =>
+    setSnapshot((prevSnapshot) => {
+      if (prevSnapshot.scopeKey !== scopeKey) return prevSnapshot;
+      const next = prevSnapshot.transactions.map((tx) =>
         tx.id === orderId
           ? {
               ...tx,
@@ -253,14 +358,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
               refundNetwork,
               refundedAt: Date.now(),
             }
-          : tx
+          : tx,
       );
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+        localStorage.setItem(scopedStorageKey, JSON.stringify(next));
       } catch {
         /* ignore */
       }
-      return next;
+      return { ...prevSnapshot, transactions: next };
     });
   };
 
@@ -323,14 +429,24 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           </p>
         </div>
         <button
-          onClick={refreshFromCoordinator}
+          onClick={() => void refreshFromCoordinator()}
           disabled={isLoading}
           className="button-hover-scale flex items-center justify-center gap-2 rounded-full border border-cyan-200/30 bg-cyan-200/[0.12] px-4 py-2 text-sm font-semibold text-cyan-50 shadow-[0_12px_34px_rgba(0,226,255,0.12)] transition hover:border-cyan-100/45 hover:bg-cyan-200/[0.18] disabled:opacity-60"
         >
           <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
-          Refresh
+          {isHistoryUnavailable ? 'Retry' : 'Refresh'}
         </button>
       </div>
+
+      {isHistoryUnavailable && (
+        <div
+          className="mb-4 shrink-0 rounded-xl border border-amber-400/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-100"
+          role="status"
+          aria-live="polite"
+        >
+          History is unavailable. Showing your last saved account history; retry when connectivity returns.
+        </div>
+      )}
 
       <div className="mb-4 flex shrink-0 gap-2 overflow-x-auto pb-1">
         {[
@@ -368,7 +484,9 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           filteredTransactions.map((tx) => (
             <div
               key={tx.id}
-              className="rounded-2xl border border-white/10 bg-white/[0.045] p-4 transition hover:border-cyan-200/20 hover:bg-white/[0.065]"
+              className={`rounded-2xl border border-white/10 bg-white/[0.045] p-4 transition hover:border-cyan-200/20 hover:bg-white/[0.065] ${
+                isHistoryUnavailable ? 'border-dashed opacity-80' : ''
+              }`}
             >
               <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-3">
@@ -379,6 +497,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   <span className="text-xs text-slate-400">
                     {formatTime(tx.timestamp)}
                   </span>
+                  {isHistoryUnavailable && (
+                    <span className="rounded-full border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                      May be stale
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">

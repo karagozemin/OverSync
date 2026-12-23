@@ -524,6 +524,7 @@ function App() {
             <TransactionHistory
               ethAddress={ethAddress}
               stellarAddress={stellarAddress || ''}
+              networkMode={networkState.mode}
             />
           )}
         </section>
