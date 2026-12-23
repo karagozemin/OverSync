@@ -18,6 +18,9 @@ vi.mock('../features/refund/RefundDialog', () => ({
 }));
 
 const STORAGE_KEY = 'oversync_transactions_v2';
+const ACCOUNT_STORAGE_KEY = `${STORAGE_KEY}:account:${encodeURIComponent(
+  'testnet:0xethaddress:gstellaraddress',
+)}`;
 
 function coordinatorOrder(overrides: Partial<Record<string, any>> = {}) {
   return {
@@ -77,14 +80,15 @@ describe('TransactionHistory recovery', () => {
       expect(screen.getByText('ETH Sepolia')).toBeInTheDocument();
     });
 
-    // One request per connected address, using the coordinator's `address` param.
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    const requestedUrls = fetchMock.mock.calls.map((call) => String(call[0]));
-    expect(requestedUrls.some((u) => u.includes('address=0xEthAddress'))).toBe(true);
-    expect(requestedUrls.some((u) => u.includes('address=GSTELLARADDRESS'))).toBe(true);
+    // Both wallet identities and the selected network are scoped in one request.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestedUrl = new URL(String(fetchMock.mock.calls[0][0]));
+    expect(requestedUrl.searchParams.get('eth')).toBe('0xEthAddress');
+    expect(requestedUrl.searchParams.get('stellar')).toBe('GSTELLARADDRESS');
+    expect(requestedUrl.searchParams.get('network')).toBe('testnet');
 
     // Recovered order persisted to local storage for the next reload.
-    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '[]');
+    const stored = JSON.parse(window.localStorage.getItem(ACCOUNT_STORAGE_KEY) || '[]');
     expect(stored).toHaveLength(1);
     expect(stored[0].id).toBe('order-recovered');
   });
@@ -103,6 +107,9 @@ describe('TransactionHistory recovery', () => {
       timestamp: Date.now(),
       direction: 'eth-to-xlm',
       ethTxHash: '0xrecoveredlocktx',
+      ethAddress: '0xEthAddress',
+      stellarAddress: 'GSTELLARADDRESS',
+      networkMode: 'testnet',
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify([localTx]));
 
@@ -115,11 +122,11 @@ describe('TransactionHistory recovery', () => {
     render(<TransactionHistory ethAddress="0xEthAddress" stellarAddress="GSTELLARADDRESS" />);
 
     await waitFor(() => {
-      const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '[]');
+      const stored = JSON.parse(window.localStorage.getItem(ACCOUNT_STORAGE_KEY) || '[]');
       expect(stored).toHaveLength(1);
     });
 
-    const stored = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '[]');
+    const stored = JSON.parse(window.localStorage.getItem(ACCOUNT_STORAGE_KEY) || '[]');
     // The coordinator's record wins since it carries authoritative on-chain data,
     // but the two entries were recognised as the same order (shared tx hash).
     expect(stored[0].id).toBe('coordinator-final-id');
@@ -141,6 +148,8 @@ describe('TransactionHistory recovery', () => {
       status: 'pending',
       timestamp: Date.now(),
       direction: 'eth-to-xlm',
+      ethAddress: '0xEthAddress',
+      networkMode: 'testnet',
     };
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify([localTx]));
 

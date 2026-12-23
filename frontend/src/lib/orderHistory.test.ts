@@ -27,6 +27,16 @@ describe('reconcileOrderHistory', () => {
     });
   });
 
+  test('merges different rows that share a hashlock', () => {
+    const orders = reconcileOrderHistory(
+      [{ id: 'local-order', hashlock: '0xAbCd', timestamp: 100, status: 'pending' }],
+      [{ id: 'coordinator-order', hashlock: '0xabcd', timestamp: 200, status: 'completed' }],
+    );
+
+    expect(orders).toHaveLength(1);
+    expect(orders[0]).toMatchObject({ id: 'coordinator-order', status: 'completed' });
+  });
+
   test('collapses duplicate cache and coordinator rows while retaining separate orders', () => {
     const orders = reconcileOrderHistory(
       [

@@ -319,7 +319,8 @@ describe("FusionWebSocketServer subscription limits", () => {
       id: "1",
       method: "subscribe",
       params: {
-        events: Object.values(EventType).slice(0, 10)
+        events: Object.values(EventType).slice(0, 8),
+        orderHashes: ["0xorder1", "0xorder2"]
       }
     }));
 
@@ -465,9 +466,9 @@ describe("FusionWebSocketServer subscription limits", () => {
     expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "invalid" }))
       .toThrow(/Invalid WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION/);
     expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "0" }))
-      .toThrow(/Must be a positive integer/);
+      .toThrow(/must be a positive integer/i);
     expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "-10" }))
-      .toThrow(/Must be a positive integer/);
+      .toThrow(/must be a positive integer/i);
   });
 
   describe("duplicate subscription handling", () => {
@@ -1071,11 +1072,14 @@ describe("FusionWebSocketServer subscription limits", () => {
       const { socket, client } = connect(server, ALLOWED);
       expect(client).not.toBeNull();
 
-      // Fill to capacity with events only
+      // Fill to capacity with 8 events and 2 order filters
       socket.emit("message", JSON.stringify({
         id: "1",
         method: "subscribe",
-        params: { events: Object.values(EventType).slice(0, 10) }
+        params: {
+          events: Object.values(EventType).slice(0, 8),
+          orderHashes: ["0xinitial-a", "0xinitial-b"]
+        }
       }));
       expect(JSON.parse(socket.sent[0]).result.subscriptionCount).toBe(10);
       socket.sent.length = 0;
@@ -1138,9 +1142,9 @@ describe("FusionWebSocketServer subscription limits", () => {
 
     it("validates environment limit as whole integer", () => {
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "10.5" }))
-        .toThrow(/must be a whole integer/);
+        .toThrow(/not a valid integer.*non-numeric characters/);
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "99.999" }))
-        .toThrow(/must be a whole integer/);
+        .toThrow(/not a valid integer.*non-numeric characters/);
     });
 
     it("rejects exceeds safe integer bounds", () => {

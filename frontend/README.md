@@ -16,8 +16,19 @@ Reproduce the recovery flow:
    remain visible with **May be stale** and the history-unavailable message.
 3. Restore **Online** while the history request is failing, then select **Retry**
    after the failure. Return a successful response containing an existing
-   `id`/`txHash` with an updated `status`.
+   order ID, hashlock, or transaction hash with an updated `status`.
 
 Expected output: the same single transaction row remains visible during the
 failure, then its status updates after retry; a second row is not added.
-Automated coverage: `npm test -- --run src/components/TransactionHistory.test.tsx src/lib/orderHistory.test.ts`.
+
+Run the focused automated coverage from the repository root:
+
+```sh
+pnpm --filter @oversync/frontend exec vitest run \
+  src/components/TransactionHistory.test.tsx \
+  src/components/TransactionHistory.recovery.test.tsx \
+  src/lib/orderHistory.test.ts
+```
+
+Expected output: all selected test files pass, including rapid reconnect
+coalescing, account/network changes, failed recovery, and duplicate rows.

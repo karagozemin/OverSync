@@ -51,6 +51,7 @@ describe('transaction history explorer links', () => {
           status: 'cancelled',
           direction: 'eth-to-xlm',
           timestamp: Date.now(),
+          networkMode: 'testnet',
         },
       ]),
     );

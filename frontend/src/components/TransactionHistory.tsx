@@ -1,48 +1,29 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Clock, CheckCircle, XCircle, ArrowRight, ExternalLink, RefreshCw, Undo2 } from 'lucide-react';
+import { Clock, CheckCircle, XCircle, ArrowRight, ExternalLink, RefreshCw, Undo2, FileText } from 'lucide-react';
 import { isTestnet } from '../config/networks';
 import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
 import HtlcReceiptCard from './HtlcReceiptCard';
+import HtlcTimeline from './HtlcTimeline';
 import SafeExternalLink from './SafeExternalLink';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
+import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
+import {
+  buildHistoryQuery,
+  historyErrorFromResponse,
+  readHistoryPage,
+} from '../lib/orderHistoryCursor';
 import { reconcileOrderHistory } from '../lib/orderHistory';
+import {
+  isRealHash,
+  isRealTransaction,
+  mapCoordinatorOrderToTransaction,
+  type Transaction,
+} from '../lib/orderRecovery';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import type { Address } from 'viem';
 import type { NetworkMode } from '../lib/useNetworkMode';
-
-interface Transaction {
-  id: string;
-  txHash: string;
-  fromNetwork: string;
-  toNetwork: string;
-  fromToken: string;
-  toToken: string;
-  amount: string;
-  estimatedAmount: string;
-  status: 'pending' | 'completed' | 'cancelled' | 'failed';
-  timestamp: number;
-  ethTxHash?: string;
-  stellarTxHash?: string;
-  ethAddress?: string;
-  stellarAddress?: string;
-  direction: 'eth-to-xlm' | 'xlm-to-eth';
-  // Refund support
-  // ETH-side refund metadata (eth-to-xlm; populated when ETH is locked on-chain)
-  onChainOrderId?: string;       // bytes32 hex (v1) or uint256 string (v2)
-  htlcContractAddress?: string;  // contract holding the locked ETH
-  htlcContractMode?: 'v1-mainnet-htlc' | 'v2-escrow';
-  timelockUnixSeconds?: number;
-  amountWei?: string;
-  // Generic refund tracking (works for both directions)
-  refundTxHash?: string;
-  refundNetwork?: 'ethereum' | 'stellar';  // which chain the refund lives on
-  refundedAt?: number;
-  autoRefundFailed?: boolean;
-  autoRefundError?: string;
-  networkMode?: 'mainnet' | 'testnet';
-}
 
 interface TransactionHistoryProps {
   ethAddress?: string;
@@ -52,6 +33,7 @@ interface TransactionHistoryProps {
 
 const STORAGE_KEY = 'oversync_transactions_v2';
 const ACCOUNT_STORAGE_PREFIX = `${STORAGE_KEY}:account:`;
+const HISTORY_PAGE_SIZE = 5;
 const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
@@ -80,10 +62,17 @@ export default function TransactionHistory({
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'cancelled'>('all');
   const [refundTarget, setRefundTarget] = useState<Transaction | null>(null);
   const [manualRefundingIds, setManualRefundingIds] = useState<Set<string>>(() => new Set());
+  const [expandedTxIds, setExpandedTxIds] = useState<Set<string>>(() => new Set());
+  const [receiptOpenIds, setReceiptOpenIds] = useState<Set<string>>(() => new Set());
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const latestScopeKey = useRef(scopeKey);
   const requestId = useRef(0);
   const activeRequest = useRef<{ scopeKey: string; id: number; promise: Promise<void> } | null>(null);
-  latestScopeKey.current = scopeKey;
+  if (latestScopeKey.current !== scopeKey) {
+    latestScopeKey.current = scopeKey;
+    requestId.current += 1;
+  }
 
   const {
     isOnline,
@@ -135,13 +124,33 @@ export default function TransactionHistory({
     );
   }, [ethAddress, hasAccount, networkMode, scopedStorageKey, stellarAddress]);
 
-  const refreshFromCoordinator = useCallback((): Promise<void> => {
+  const isTxExpanded = (tx: Transaction): boolean => {
+    if (expandedTxIds.has(`${tx.id}_hidden`)) return false;
+    if (expandedTxIds.has(tx.id)) return true;
+    return isTestnetTx(tx) && tx.status === 'pending';
+  };
+
+  const toggleExpandTx = (id: string, isDefaultExpanded: boolean) => {
+    setExpandedTxIds((previous) => {
+      const next = new Set(previous);
+      const key = isDefaultExpanded ? `${id}_hidden` : id;
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const fetchHistoryPage = useCallback((cursor: string | null): Promise<void> => {
     const pending = activeRequest.current;
-    if (pending?.scopeKey === scopeKey) return pending.promise;
+    if (pending?.scopeKey === scopeKey && pending.id === requestId.current) {
+      return pending.promise;
+    }
 
     const apiBase = API_BASE_URL;
     if (!hasAccount) {
       setSnapshot({ scopeKey, transactions: loadFromStorage() });
+      setNextCursor(null);
+      setHistoryError(null);
       setIsLoading(false);
       return Promise.resolve();
     }
@@ -150,18 +159,26 @@ export default function TransactionHistory({
     setIsLoading(true);
     const promise = (async () => {
       try {
-        const params = new URLSearchParams();
-        if (ethAddress) params.set('eth', ethAddress);
-        if (stellarAddress) params.set('stellar', stellarAddress);
-        const res = await fetch(`${apiBase}/api/orders/history?${params.toString()}`);
-        if (!res.ok) throw new Error(`Coordinator returned ${res.status}`);
-        const body = await res.json();
+        const query = buildHistoryQuery({
+          ethAddress,
+          stellarAddress,
+          network: networkMode,
+          limit: HISTORY_PAGE_SIZE,
+          cursor,
+        });
+        const res = await fetch(`${apiBase}/api/orders/history?${query}`);
+        const body: unknown = await res.json().catch(() => null);
+        if (!res.ok) throw historyErrorFromResponse(res.status, body);
 
-        if (latestScopeKey.current !== scopeKey) return;
+        if (
+          latestScopeKey.current !== scopeKey ||
+          requestId.current !== currentRequestId
+        ) return;
 
-        const remote: Transaction[] = Array.isArray(body?.transactions)
-          ? body.transactions.filter(isRealTransaction)
-          : [];
+        const page = readHistoryPage(body);
+        const remote = page.orders
+          .map((order) => mapCoordinatorOrderToTransaction(order, networkMode))
+          .filter(isRealTransaction);
         const merged = reconcileOrderHistory(
           loadFromStorage(),
           remote,
@@ -172,10 +189,16 @@ export default function TransactionHistory({
           console.warn('Could not save account-scoped transaction history:', err);
         }
         setSnapshot({ scopeKey, transactions: merged });
+        setNextCursor(page.nextCursor);
+        setHistoryError(null);
         markBackendAvailable();
       } catch (err) {
-        if (latestScopeKey.current === scopeKey) {
+        if (
+          latestScopeKey.current === scopeKey &&
+          requestId.current === currentRequestId
+        ) {
           console.warn('Coordinator history unavailable; retaining the last saved account history:', err);
+          setHistoryError(err instanceof Error ? err.message : 'Could not load transaction history.');
           markBackendUnavailable();
         }
       } finally {
@@ -202,7 +225,18 @@ export default function TransactionHistory({
     scopeKey,
     scopedStorageKey,
     stellarAddress,
+    networkMode,
   ]);
+
+  const refreshFromCoordinator = useCallback(
+    () => fetchHistoryPage(null),
+    [fetchHistoryPage],
+  );
+
+  const loadMoreFromCoordinator = useCallback(
+    () => (nextCursor ? fetchHistoryPage(nextCursor) : Promise.resolve()),
+    [fetchHistoryPage, nextCursor],
+  );
 
   useEffect(() => {
     setSnapshot({ scopeKey, transactions: loadFromStorage() });

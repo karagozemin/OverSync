@@ -121,9 +121,20 @@ describe('mergeTransactions', () => {
   });
 
   test('dedupes by hashlock even when ids differ', () => {
-    const local = [makeLocalTransaction({ id: 'local-temp-id' })];
+    const local = [
+      makeLocalTransaction({
+        id: 'local-temp-id',
+        txHash: '0xlocaltx',
+        hashlock: '0xhashlock123',
+      }),
+    ];
     const remote = [
-      mapCoordinatorOrderToTransaction(makeCoordinatorOrder({ id: 'coordinator-final-id' })),
+      mapCoordinatorOrderToTransaction(
+        makeCoordinatorOrder({
+          id: 'coordinator-final-id',
+          src: { ...makeCoordinatorOrder().src, orderId: '0xotherorderid', lockTx: '0xremotetx' },
+        }),
+      ),
     ];
 
     const merged = mergeTransactions(local, remote);

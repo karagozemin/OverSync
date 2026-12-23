@@ -2,6 +2,7 @@ export interface OrderHistoryItem {
   id?: string;
   orderId?: string;
   onChainOrderId?: string;
+  hashlock?: string;
   txHash?: string;
   ethTxHash?: string;
   stellarTxHash?: string;
@@ -16,6 +17,8 @@ function identityAliases(order: OrderHistoryItem): string[] {
   ]
     .filter((value): value is string => Boolean(value?.trim()))
     .map((value) => `order:${value.trim().toLowerCase()}`);
+
+  if (order.hashlock?.trim()) aliases.push(`hashlock:${order.hashlock.trim().toLowerCase()}`);
 
   for (const hash of [order.txHash, order.ethTxHash, order.stellarTxHash]) {
     if (hash?.trim()) aliases.push(`tx:${hash.trim().toLowerCase()}`);
