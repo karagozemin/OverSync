@@ -11,7 +11,7 @@
  * public reporting.
  */
 
-import raw from "./deployments.testnet.json";
+import raw from "./deployments.testnet.json" with { type: "json" };
 
 export type DeploymentStatus =
   | "testnet-live"

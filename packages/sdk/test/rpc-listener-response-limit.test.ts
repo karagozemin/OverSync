@@ -1,7 +1,10 @@
 import { expect, it } from "vitest";
-import { createPublicClient, http } from "viem";
+import { createPublicClient } from "viem";
 
-import { createBoundedFetch, RpcResponseTooLargeError } from "../src/rpc-response-limit.js";
+import {
+  createBoundedEthereumTransport,
+  RpcResponseTooLargeError,
+} from "../src/rpc-response-limit.js";
 import { createSorobanRpcClient } from "../src/soroban-listener-rpc.js";
 
 function streamedResponse(text: string, cancelled: () => void): Response {
@@ -14,12 +17,9 @@ function streamedResponse(text: string, cancelled: () => void): Response {
 it("stops a streamed Ethereum response before viem can parse it", async () => {
   let cancelled = false;
   const client = createPublicClient({
-    transport: http("https://rpc.invalid", {
-      retryCount: 0,
-      fetchFn: createBoundedFetch("ethereum", 32, async () => {
+    transport: createBoundedEthereumTransport("https://rpc.invalid", 32, async () => {
         return streamedResponse("a".repeat(33), () => { cancelled = true; });
       }),
-    }),
   });
   await expect(client.getBlockNumber({ cacheTime: 0 })).rejects.toThrow(/32 byte limit/);
   expect(cancelled).toBe(true);

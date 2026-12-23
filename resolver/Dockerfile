@@ -1,17 +1,20 @@
-FROM node:20-alpine AS builder
-WORKDIR /app
+FROM node:22-alpine AS builder
+WORKDIR /workspace
 RUN corepack enable
-COPY package.json tsconfig.json ./
-RUN npm install --no-audit --no-fund
-COPY src ./src
-RUN npm run build
+COPY . .
+RUN pnpm install --filter @oversync/resolver... --frozen-lockfile
+RUN pnpm --filter @oversync/resolver... build
 
-FROM node:20-alpine AS runtime
+FROM node:22-alpine AS runtime
 WORKDIR /app
-RUN corepack enable
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/node_modules ./node_modules
-COPY package.json ./
+ENV NODE_ENV=production
+COPY --from=builder /workspace/node_modules/.pnpm ./node_modules/.pnpm
+COPY --from=builder /workspace/resolver/package.json ./resolver/package.json
+COPY --from=builder /workspace/resolver/dist ./resolver/dist
+COPY --from=builder /workspace/resolver/node_modules ./resolver/node_modules
+COPY --from=builder /workspace/packages/sdk/package.json ./packages/sdk/package.json
+COPY --from=builder /workspace/packages/sdk/dist ./packages/sdk/dist
+COPY --from=builder /workspace/packages/sdk/node_modules ./packages/sdk/node_modules
 # Standard OCI labels (issue #400). Declared after the last RUN so a new
 # revision does not invalidate cached layers. CI overrides the defaults with
 # --build-arg; enforced by scripts/lib/dockerfile-oci-labels.mjs.
@@ -23,6 +26,6 @@ LABEL org.opencontainers.image.source="${OCI_SOURCE}" \
       org.opencontainers.image.version="${OCI_VERSION}" \
       org.opencontainers.image.licenses="MIT"
 USER node
-ENV NODE_ENV=production
+WORKDIR /app/resolver
 ENTRYPOINT ["node", "dist/index.js"]
 CMD ["run"]

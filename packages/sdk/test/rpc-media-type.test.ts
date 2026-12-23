@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
-import { createPublicClient, http } from "viem";
-import { createBoundedFetch } from "../src/rpc-response-limit.js";
+import { createPublicClient } from "viem";
+import { createBoundedEthereumTransport } from "../src/rpc-response-limit.js";
 import { UnexpectedJsonRpcContentTypeError } from "../src/rpc-response.js";
 import { createSorobanRpcClient } from "../src/soroban-listener-rpc.js";
 
@@ -14,10 +14,7 @@ it.each([undefined, "text/html", "text/html; charset=untrusted"])(
   async (type) => {
     const fetchImpl = async () => rpcResponse(type, "0x2a");
     const ethereum = createPublicClient({
-      transport: http("https://rpc.invalid", {
-        retryCount: 0,
-        fetchFn: createBoundedFetch("ethereum", 1024, fetchImpl),
-      }),
+      transport: createBoundedEthereumTransport("https://rpc.invalid", 1024, fetchImpl),
     });
     const soroban = createSorobanRpcClient("https://rpc.invalid", { fetchImpl });
 

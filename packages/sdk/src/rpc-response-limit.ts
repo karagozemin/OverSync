@@ -1,3 +1,4 @@
+import { custom } from "viem";
 import { assertJsonRpcResponseContentType } from "./rpc-response.js";
 
 /**
@@ -173,4 +174,45 @@ export function createBoundedFetch(
       headers
     });
   };
+}
+
+/** Create a viem transport that applies the response guard to every Ethereum RPC request. */
+export function createBoundedEthereumTransport(
+  url: string,
+  limit: number = DEFAULT_MAX_RPC_RESPONSE_BYTES,
+  fetchImpl?: FetchLike
+) {
+  const boundedFetch = createBoundedFetch("ethereum", limit, fetchImpl);
+  let requestId = 0;
+
+  return custom({
+    async request({ method, params }: { method: string; params?: unknown }) {
+      const response = await boundedFetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: ++requestId,
+          method,
+          ...(params !== undefined ? { params } : {}),
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      if (!response.ok) {
+        throw new Error(`Ethereum RPC ${method} failed with HTTP ${response.status}`);
+      }
+
+      const payload = (await response.json()) as {
+        result?: unknown;
+        error?: { code?: number; message?: string; data?: unknown };
+      };
+      if (payload.error) {
+        const error = new Error(payload.error.message ?? "Ethereum JSON-RPC request failed");
+        Object.assign(error, { code: payload.error.code, data: payload.error.data });
+        throw error;
+      }
+      return payload.result;
+    },
+  });
 }

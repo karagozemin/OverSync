@@ -1,13 +1,15 @@
 import {
   createPublicClient,
-  http,
   parseAbiItem,
   type PublicClient
 } from "viem";
 import { sepolia, mainnet } from "viem/chains";
 import { type Logger } from "pino";
 import type { EthereumConfig } from "../config.js";
-import { createBoundedFetch, DEFAULT_MAX_RPC_RESPONSE_BYTES } from "../rpc-response-limit.js";
+import {
+  createBoundedEthereumTransport,
+  DEFAULT_MAX_RPC_RESPONSE_BYTES
+} from "../rpc-response-limit.js";
 
 /**
  * Stream HTLCEscrow events from the configured Ethereum chain.
@@ -42,9 +44,7 @@ export class EthereumListener {
       chain: cfg.chainId === 1 ? mainnet : sepolia,
       // Every JSON-RPC body is read through the listener's byte cap, so a
       // hostile endpoint cannot exhaust memory before viem parses it.
-      transport: http(cfg.rpcUrl, {
-        fetchFn: createBoundedFetch("ethereum", maxResponseBytes)
-      })
+      transport: createBoundedEthereumTransport(cfg.rpcUrl, maxResponseBytes)
     });
   }
 
