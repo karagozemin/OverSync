@@ -171,7 +171,7 @@ sequenceDiagram
     participant XLM as oversync-htlc (Stellar)
 
     User->>Coord: POST /orders {fromAsset:ETH, toAsset:XLM, amount}
-    Note over Coord: secret = random32()<br/>hashlock = sha256(secret)
+    Note over Coord: secret = random32()<br/>hashlock = sha256(uint256(orderId, big-endian) || secret)
     Coord-->>User: {orderId, hashlock, timelock_eth=24h, timelock_xlm=12h}
 
     User->>ETH: createOrder(hashlock, timelock_eth, beneficiary=resolver)
@@ -214,7 +214,7 @@ sequenceDiagram
     participant ETH as HTLCEscrow (Sepolia)
 
     User->>Coord: POST /orders {fromAsset:XLM, toAsset:ETH, amount}
-    Note over Coord: secret = random32()<br/>hashlock = sha256(secret)
+    Note over Coord: secret = random32()<br/>hashlock = sha256(uint256(orderId, big-endian) || secret)
     Coord-->>User: {orderId, hashlock, timelock_xlm=24h, timelock_eth=12h}
 
     User->>XLM: create_order(hashlock, timelock_xlm, beneficiary=resolver)
@@ -601,15 +601,16 @@ deliberately conservative.
 
 | Property | Choice | Rationale |
 |---|---|---|
-| Default digest | `sha256` (32 bytes) | Both EVM and Soroban natively support sha256; lets a single preimage be reused across both chains in one swap |
-| EVM compatibility | `keccak256` accepted as alternative | Lets pure-EVM tools (Foundry, Hardhat, classic atomic-swap libraries) plug in without re-hashing |
-| Preimage size | 32 bytes (256 bits) | Brute-force resistance ≥ 2^256; ample margin |
+| Default digest | Order-bound `sha256` (32 bytes) | EVM and Soroban hash the 32-byte big-endian order ID followed by the non-empty preimage |
+| EVM compatibility | `keccak256` is legacy-only | V2 escrows accept only the order-bound SHA-256 commitment; the legacy `MainnetHTLC` retains its historical hash behavior |
+| Preimage size | 32 bytes for generated secrets | Generated secrets have 256 bits of entropy; the V2 commitment accepts non-empty preimage bytes |
 | Preimage source | `crypto.getRandomValues` (browser) / `crypto.randomBytes` (Node) | CSPRNG; never a deterministic derivation from order metadata |
 
-The dual-hash support is verified by a Hardhat test that creates an
-order with a `sha256(s)` hashlock and claims it with the same `s` and
-again with `keccak256(s)` as a control — only the matching one
-succeeds. See `contracts/test/v2/HTLCEscrow.t.ts`.
+V2 computes `sha256(uint256(orderId, 32-byte big-endian) || preimage)`.
+Both chain legs use the same order ID and preimage to produce the shared
+hashlock. The shared test vector and cross-chain behavior are covered by
+`packages/sdk/test/secrets.test.ts`, `contracts/test/v2/HTLCEscrow.test.ts`,
+and `e2e/hashlock-parity.test.ts`.
 
 ### 7.2 Timelocks
 

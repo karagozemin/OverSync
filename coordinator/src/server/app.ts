@@ -61,7 +61,7 @@ export function createApp(deps: AppDeps): Express {
     windowMs: readinessWindowMs,
     trustedProxy: readTrustedProxyPolicy(),
   }));
-  app.use(metricsRoutes());
+  app.use(metricsRoutes(deps.orders));
   app.use("/api", ordersRoutes(deps.orders, { network: deps.network }));
   app.use("/api", secretsRoutes(deps.secrets));
   app.use("/api", quotesRoutes(deps.quotes));

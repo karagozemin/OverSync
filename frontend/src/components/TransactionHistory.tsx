@@ -7,6 +7,7 @@ import OrderStaleBanner from './OrderStaleBanner';
 import HtlcReceiptCard from './HtlcReceiptCard';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
+import { groupPendingRefunds, type RefundWindow } from '../lib/refundWindow';
 import {
   buildHistoryQuery,
   filterTransactionsByDateRange,
@@ -153,6 +154,9 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     { orderId: string; phase: 'loading' } | { orderId: string; phase: 'error'; message: string } | null
   >(null);
   const [recoveryRetry, setRecoveryRetry] = useState(0);
+  // Clock used to classify refund windows; ticked so groups update as
+  // deadlines pass. Reset whenever the connected accounts change.
+  const [refundWindowNowMs, setRefundWindowNowMs] = useState<number>(() => Date.now());
   // Mirrors `transactions` so a page can be folded into the list that is
   // actually on screen. Paging must accumulate, and reading `transactions`
   // from the fetch callback's closure would fold into a stale list.
@@ -536,6 +540,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     setActiveSelection({ orderId, scope: selectionScope });
   };
 
+  // Tick the refund-window clock so groups update as deadlines pass, and
+  // reset it whenever the connected accounts change.
+  useEffect(() => {
+    setRefundWindowNowMs(Date.now());
+    const timer = setInterval(() => setRefundWindowNowMs(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [ethAddress, stellarAddress]);
+
   const getStatusColor = (status: Transaction['status']) => {
     switch (status) {
       case 'completed':
@@ -581,6 +593,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   const filteredTransactions = transactions.filter(tx =>
     filter === 'all' || tx.status === filter
   );
+
+  // Read-only refund-window view built from the loaded pending orders using
+  // the existing refund rules (refund opens after the source timelock
+  // expires) for both directions. Groups update as `refundWindowNowMs`
+  // passes each deadline and reset when the connected accounts change.
+  const pendingTransactions = transactions.filter((tx) => tx.status === 'pending');
+  const refundGroups = groupPendingRefunds(pendingTransactions, refundWindowNowMs);
+  const hasPendingRefunds = pendingTransactions.length > 0;
 
   const getEtherscanUrl = (txHash: string): string => {
     const base = isTestnet() ? 'https://sepolia.etherscan.io' : 'https://etherscan.io';
@@ -862,6 +882,65 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         notice={bookmarks.notice}
         formatAge={formatTime}
       />
+
+      {hasPendingRefunds && (
+        <div className="mb-4 shrink-0 rounded-2xl border border-white/10 bg-white/[0.035] p-4">
+          <h3 className="text-xs uppercase tracking-[0.22em] text-slate-400 mb-3">Refund window</h3>
+          {([["upcoming", "Upcoming"], ["currently-eligible", "Eligible now"], ["unknown", "Unknown"]] as const).map(
+            ([key, label]) => {
+              const items = refundGroups[key as RefundWindow];
+              if (items.length === 0) return null;
+              return (
+                <div key={key} className="mb-3 last:mb-0">
+                  <p className="text-sm font-semibold text-slate-300 mb-1">
+                    {label} ({items.length})
+                  </p>
+                  <div className="space-y-1">
+                    {items.map((item) => {
+                      const tx = pendingTransactions.find((t) => t.id === item.txId);
+                      const canAct =
+                        (tx && canRefund(tx)) || (tx && canManualRefundXlm(tx));
+                      return (
+                        <div
+                          key={item.txId}
+                          className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/10 bg-white/[0.02] text-sm"
+                        >
+                          <div className="flex items-center gap-2">
+                            <span className="text-slate-400">{item.txId}</span>
+                            <span className="text-xs text-slate-500">{item.direction}</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`px-2 py-0.5 rounded text-xs ${
+                                item.window === "currently-eligible"
+                                  ? "text-emerald-300 bg-emerald-500/10 border border-emerald-500/20"
+                                  : item.window === "upcoming"
+                                  ? "text-cyan-300 bg-cyan-500/10 border border-cyan-500/20"
+                                  : "text-slate-500 bg-white/5 border border-white/10"
+                              }`}
+                            >
+                              {item.window}
+                            </span>
+                            {canAct && tx && (
+                              <button
+                                onClick={() => setRefundTarget(tx)}
+                                className="flex items-center gap-1 rounded border border-white/10 bg-white/[0.05] px-2 py-0.5 text-xs text-slate-300 hover:bg-white/[0.1] disabled:opacity-50"
+                                disabled={manualRefundingIds.has(tx.id)}
+                              >
+                                {item.window === "currently-eligible" ? "Refund" : "Refund"}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            }
+          )}
+        </div>
+      )}
 
       <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1">
         {filteredTransactions.length === 0 ? (
