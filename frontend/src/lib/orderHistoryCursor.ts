@@ -39,6 +39,10 @@ export function buildHistoryQuery(input: {
   network: 'testnet' | 'mainnet';
   limit?: number;
   cursor?: string | null;
+  /** Inclusive lower bound, Unix seconds. */
+  from?: number | null;
+  /** Exclusive upper bound, Unix seconds. */
+  to?: number | null;
 }): string {
   const params = new URLSearchParams();
   if (input.ethAddress) params.set('eth', input.ethAddress);
@@ -46,7 +50,121 @@ export function buildHistoryQuery(input: {
   params.set('network', input.network);
   params.set('limit', String(input.limit ?? 20));
   if (input.cursor) params.set('cursor', input.cursor);
+  if (typeof input.from === 'number') params.set('from', String(input.from));
+  if (typeof input.to === 'number') params.set('to', String(input.to));
   return params.toString();
+}
+
+/**
+ * Date-range helpers for transaction history.
+ *
+ * The UI lets the user pick inclusive local calendar dates (`YYYY-MM-DD`).
+ * The coordinator filters on UTC Unix seconds with a half-open interval:
+ * `created_at >= from` and `created_at < to`. A local day is not always 24
+ * hours long (DST transitions make it 23 or 25 hours), so the upper bound is
+ * computed as local midnight of the *next* calendar day, not `from + 86400`.
+ */
+export interface UnixDateRange {
+  from?: number;
+  to?: number;
+}
+
+export interface ParsedDateRange {
+  /** Present only when the input is valid and at least one date is set. */
+  range: UnixDateRange | null;
+  /** User-facing validation message, or null when valid. */
+  error: string | null;
+  /** True when at least one date field has a value. */
+  active: boolean;
+}
+
+const LOCAL_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Parse a strict `YYYY-MM-DD` calendar date as local midnight. */
+export function parseLocalCalendarDate(value: string): Date | null {
+  const match = LOCAL_DATE.exec(value.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  if (
+    date.getFullYear() !== year ||
+    date.getMonth() !== month - 1 ||
+    date.getDate() !== day
+  ) {
+    return null;
+  }
+  return date;
+}
+
+/**
+ * Translate inclusive local calendar dates into a validated half-open UTC
+ * interval in Unix seconds.
+ */
+export function localDateRangeToUnix(input: {
+  fromDate?: string | null;
+  toDate?: string | null;
+}): ParsedDateRange {
+  const fromRaw = (input.fromDate ?? '').trim();
+  const toRaw = (input.toDate ?? '').trim();
+  const active = fromRaw.length > 0 || toRaw.length > 0;
+  if (!active) return { range: null, error: null, active: false };
+
+  let from: Date | null = null;
+  let to: Date | null = null;
+  if (fromRaw) {
+    from = parseLocalCalendarDate(fromRaw);
+    if (!from) {
+      return { range: null, error: 'From date is not a valid calendar date.', active };
+    }
+  }
+  if (toRaw) {
+    to = parseLocalCalendarDate(toRaw);
+    if (!to) {
+      return { range: null, error: 'To date is not a valid calendar date.', active };
+    }
+  }
+  if (from && to && from.getTime() > to.getTime()) {
+    return { range: null, error: 'From date must be on or before to date.', active };
+  }
+
+  const range: UnixDateRange = {};
+  if (from) {
+    const y = from.getFullYear();
+    const m = from.getMonth();
+    const d = from.getDate();
+    range.from = Math.floor(new Date(y, m, d).getTime() / 1000);
+  }
+  if (to) {
+    const y = to.getFullYear();
+    const m = to.getMonth();
+    const d = to.getDate();
+    // Local midnight of the next calendar day; handles 23h/25h DST days.
+    range.to = Math.floor(new Date(y, m, d + 1).getTime() / 1000);
+  }
+  return { range, error: null, active: true };
+}
+
+/** True when `timestampMs` falls inside the half-open Unix-second range. */
+export function isWithinDateRange(
+  timestampMs: number,
+  range: UnixDateRange | null | undefined
+): boolean {
+  if (!range) return true;
+  const seconds = timestampMs / 1000;
+  if (typeof range.from === 'number' && seconds < range.from) return false;
+  if (typeof range.to === 'number' && seconds >= range.to) return false;
+  return true;
+}
+
+/** Filter transactions by their `timestamp` (milliseconds) against a range. */
+export function filterTransactionsByDateRange<T extends { timestamp: number }>(
+  items: T[],
+  range: UnixDateRange | null | undefined
+): T[] {
+  if (!range) return items;
+  return items.filter((item) => isWithinDateRange(item.timestamp, range));
 }
 
 /**

@@ -12,11 +12,11 @@
  */
 import { isDirection, type Direction } from "../../persistence/orders-repo.js";
 
-/** Version 2 added the snapshot boundary (`s`) and the direction filter (`d`). */
+/** Version 2 added the snapshot boundary (`s`), direction filter (`d`) and date range (`f`, `t`). */
 export const CURSOR_VERSION = 2;
 
 /**
- * Version 1 predates both, so every such cursor came from an unfiltered page
+ * Version 1 predates them all, so every such cursor came from an unfiltered page
  * without a snapshot. It is still accepted, but only for an unfiltered request.
  */
 const LEGACY_CURSOR_VERSION = 1;
@@ -39,6 +39,10 @@ export interface HistoryCursor {
   snapshotId?: number;
   /** The direction filter of this page of history; absent when unfiltered. */
   direction?: Direction;
+  /** Inclusive lower bound (Unix seconds) of the filtered range, when set. */
+  from?: number;
+  /** Exclusive upper bound (Unix seconds) of the filtered range, when set. */
+  to?: number;
 }
 
 /** The request a cursor is being checked against. */
@@ -47,6 +51,8 @@ export interface CursorScope {
   network: string;
   /** Absent when the request asks for both directions. */
   direction?: Direction;
+  from?: number;
+  to?: number;
 }
 
 export type CursorRejection =
@@ -54,7 +60,8 @@ export type CursorRejection =
   | "unsupported_version"
   | "user_mismatch"
   | "network_mismatch"
-  | "direction_mismatch";
+  | "direction_mismatch"
+  | "filter_mismatch";
 
 export type CursorValidation =
   | { ok: true; cursor: HistoryCursor }
@@ -76,9 +83,15 @@ function normaliseNetwork(network: string): string {
  * frontend can drop it straight into a `URLSearchParams`.
  */
 export function encodeHistoryCursor(cursor: HistoryCursor): string {
+  // Version 2 as soon as there is anything a version 1 cursor cannot carry.
   const version =
-    cursor.snapshotId === undefined && cursor.direction === undefined ? LEGACY_CURSOR_VERSION : CURSOR_VERSION;
-  const payload = {
+    cursor.snapshotId === undefined &&
+    cursor.direction === undefined &&
+    cursor.from === undefined &&
+    cursor.to === undefined
+      ? LEGACY_CURSOR_VERSION
+      : CURSOR_VERSION;
+  const payload: Record<string, unknown> = {
     v: version,
     c: Math.trunc(cursor.createdAt),
     p: cursor.publicId.toLowerCase(),
@@ -88,6 +101,8 @@ export function encodeHistoryCursor(cursor: HistoryCursor): string {
     // Always present in version 2, so "unfiltered" is stated rather than inferred.
     ...(version === CURSOR_VERSION ? { d: cursor.direction ?? null } : {})
   };
+  if (cursor.from !== undefined) payload.f = Math.trunc(cursor.from);
+  if (cursor.to !== undefined) payload.t = Math.trunc(cursor.to);
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
@@ -106,10 +121,10 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
   }
   if (typeof parsed !== "object" || parsed === null) return null;
 
-  const { v, c, p, u, n, s, d } = parsed as Record<string, unknown>;
+  const { v, c, p, u, n, s, d, f, t } = parsed as Record<string, unknown>;
   if (v === LEGACY_CURSOR_VERSION) {
-    // Version 1 never carried a snapshot or a direction; one that does was not issued here.
-    if (s !== undefined || d !== undefined) return null;
+    // Version 1 never carried a snapshot or a filter; one that does was not issued here.
+    if (s !== undefined || d !== undefined || f !== undefined || t !== undefined) return null;
   } else if (v !== CURSOR_VERSION || (d !== null && !isDirection(d))) {
     return null;
   }
@@ -118,8 +133,10 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
   if (typeof p !== "string" || !PUBLIC_ID.test(p)) return null;
   if (typeof u !== "string" || u.length === 0) return null;
   if (typeof n !== "string" || !NETWORK.test(n)) return null;
+  if (f !== undefined && (typeof f !== "number" || !Number.isInteger(f) || f < 0)) return null;
+  if (t !== undefined && (typeof t !== "number" || !Number.isInteger(t) || t < 0)) return null;
 
-  return {
+  const cursor: HistoryCursor = {
     createdAt: c,
     publicId: p,
     user: u,
@@ -127,6 +144,9 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
     ...(typeof s === "number" ? { snapshotId: s } : {}),
     ...(isDirection(d) ? { direction: d } : {})
   };
+  if (f !== undefined) cursor.from = f;
+  if (t !== undefined) cursor.to = t;
+  return cursor;
 }
 
 /**
@@ -165,6 +185,13 @@ export function validateHistoryCursor(raw: unknown, scope: CursorScope): CursorV
       ok: false,
       reason: "direction_mismatch",
       message: "Cursor was issued for a different direction filter"
+    };
+  }
+  if (cursor.from !== scope.from || cursor.to !== scope.to) {
+    return {
+      ok: false,
+      reason: "filter_mismatch",
+      message: "Cursor was issued for a different date range"
     };
   }
   return { ok: true, cursor };

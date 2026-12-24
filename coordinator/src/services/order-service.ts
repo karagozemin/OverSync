@@ -234,7 +234,8 @@ export interface OrderService {
     address: string,
     limit?: number,
     before?: { createdAt: number; publicId: string },
-    direction?: Direction
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]>;
   historyPage(
     address: string,
@@ -242,7 +243,8 @@ export interface OrderService {
     before?: { createdAt: number; publicId: string },
     snapshotId?: number,
     captureSnapshot?: boolean,
-    direction?: Direction
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderHistoryPage>;
   /** Newest persisted observation (unix seconds) for the address, or null. */
   getLatestObservation(address: string): Promise<number | null>;
@@ -377,9 +379,10 @@ export class OrderService {
     address: string,
     limit = DEFAULT_HISTORY_LIMIT,
     before?: { createdAt: number; publicId: string },
-    direction?: Direction
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]> {
-    return this.repo.findByAddressPage(address, limit, before, direction);
+    return this.repo.findByAddressPage(address, limit, before, direction, range);
   }
 
   historyPage(
@@ -388,9 +391,18 @@ export class OrderService {
     before?: { createdAt: number; publicId: string },
     snapshotId?: number,
     captureSnapshot = false,
-    direction?: Direction
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderHistoryPage> {
-    return this.repo.findByAddressHistoryPage(address, limit, before, snapshotId, captureSnapshot, direction);
+    return this.repo.findByAddressHistoryPage(
+      address,
+      limit,
+      before,
+      snapshotId,
+      captureSnapshot,
+      direction,
+      range
+    );
   }
 
   getLatestObservation(address: string): Promise<number | null> {

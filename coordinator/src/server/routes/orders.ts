@@ -68,6 +68,23 @@ function readHistoryAddress(query: Request["query"]): string {
   return "";
 }
 
+/**
+ * Parse an optional `from` / `to` query parameter. Each value is a
+ * non-negative integer count of Unix seconds. The range is half-open:
+ * `created_at >= from` and `created_at < to`.
+ */
+function parseRangeBound(raw: Request["query"][string]): { value?: number; error?: string } {
+  if (raw === undefined) return {};
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+    return { error: "from and to must be non-negative integer Unix seconds" };
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value)) {
+    return { error: "from and to must be non-negative integer Unix seconds" };
+  }
+  return { value };
+}
+
 function orderValidationResponse(err: OrderValidationError): { status: number; body: Record<string, unknown> } {
   if (err.code === "QUOTE_EXPIRED") {
     return { status: 400, body: { error: "quote_expired", message: err.message } };
@@ -274,6 +291,27 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
       return;
     }
 
+    // Date filter: `from` is inclusive, `to` is exclusive, both UTC seconds.
+    const fromParsed = parseRangeBound(req.query.from);
+    const toParsed = parseRangeBound(req.query.to);
+    if (fromParsed.error || toParsed.error) {
+      res.status(400).json({
+        error: "invalid_date_range",
+        message: fromParsed.error ?? toParsed.error
+      });
+      return;
+    }
+    const from = fromParsed.value;
+    const to = toParsed.value;
+    if (from !== undefined && to !== undefined && from > to) {
+      res.status(400).json({
+        error: "invalid_date_range",
+        message: "from must be less than or equal to to"
+      });
+      return;
+    }
+    const range = from !== undefined || to !== undefined ? { from, to } : undefined;
+
     const rawLimit = req.query.limit === undefined ? DEFAULT_LIMIT : Number(req.query.limit);
     if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > MAX_LIMIT) {
       res.status(400).json({
@@ -303,7 +341,7 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     let snapshotId: number | undefined;
     const cursorParam = req.query.cursor;
     if (cursorParam !== undefined) {
-      const validation = validateHistoryCursor(cursorParam, { user: address, network, direction });
+      const validation = validateHistoryCursor(cursorParam, { user: address, network, direction, from, to });
       if (!validation.ok) {
         res.status(400).json({ error: "invalid_cursor", reason: validation.reason, message: validation.message });
         return;
@@ -323,9 +361,10 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
           before,
           snapshotId,
           cursorParam === undefined,
-          direction
+          direction,
+          range
         ),
-        // Scope-wide newest observation: not affected by `limit`, filter or cursor.
+        // Scope-wide newest observation: not affected by `limit`, filters or cursor.
         orders.getLatestObservation(address)
       ]);
       const rows = historyPage.rows;
@@ -364,7 +403,9 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
               user: address,
               network,
               direction,
-              ...(typeof nextSnapshotId === "number" ? { snapshotId: nextSnapshotId } : {})
+              ...(typeof nextSnapshotId === "number" ? { snapshotId: nextSnapshotId } : {}),
+              ...(from !== undefined ? { from } : {}),
+              ...(to !== undefined ? { to } : {})
             })
           : null;
 

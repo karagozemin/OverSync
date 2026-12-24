@@ -291,6 +291,8 @@ export class OrdersRepository {
       FROM orders CROSS JOIN history_snapshot
       WHERE (orders.src_address = :addr OR orders.dst_address = :addr)
         AND (:hasDirection = 0 OR orders.direction = :direction)
+        AND (:hasFrom = 0 OR orders.created_at >= :fromTs)
+        AND (:hasTo = 0 OR orders.created_at < :toTs)
         AND (
           :hasCursor = 0
           OR orders.created_at < :cursorCreatedAt
@@ -571,14 +573,20 @@ export class OrdersRepository {
    *
    * `direction` is applied in SQL, before `LIMIT`, so a page is only short
    * when there really are no more matching orders.
+   *
+   * `range` is a half-open UTC interval in Unix seconds:
+   * `created_at >= from` (when set) and `created_at < to` (when set). It is
+   * applied before the keyset condition so page boundaries stay inside the
+   * selected window.
    */
   async findByAddressPage(
     addr: string,
     limit: number,
     before?: { createdAt: number; publicId: string },
-    direction?: Direction
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]> {
-    return (await this.findByAddressHistoryPage(addr, limit, before, undefined, false, direction)).rows;
+    return (await this.findByAddressHistoryPage(addr, limit, before, undefined, false, direction, range)).rows;
   }
 
   async findByAddressHistoryPage(
@@ -587,7 +595,8 @@ export class OrdersRepository {
     before?: { createdAt: number; publicId: string },
     snapshotId?: number,
     captureSnapshot = false,
-    direction?: Direction
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderHistoryPage> {
     const rows = await this.all<OrderHistoryDbRow>(this.byAddress, {
       addr,
@@ -598,6 +607,10 @@ export class OrdersRepository {
       legacyUnbounded: !captureSnapshot && snapshotId === undefined ? 1 : 0,
       hasDirection: direction ? 1 : 0,
       direction: direction ?? "",
+      hasFrom: range?.from !== undefined ? 1 : 0,
+      fromTs: range?.from ?? 0,
+      hasTo: range?.to !== undefined ? 1 : 0,
+      toTs: range?.to ?? 0,
       hasCursor: before ? 1 : 0,
       cursorCreatedAt: before?.createdAt ?? 0,
       cursorPublicId: before?.publicId ?? ""
