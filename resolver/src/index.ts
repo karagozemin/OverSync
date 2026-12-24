@@ -99,6 +99,20 @@ program
     process.exit(code);
   });
 
+program
+  .command("readiness-compare")
+  .description(
+    "Offline: compare two saved readiness JSON reports by check ID and report regressions, " +
+      "improvements, added and missing checks. Prints only IDs and statuses; makes no RPC calls."
+  )
+  .argument("<baseline>", "Path to the earlier readiness JSON report")
+  .argument("<candidate>", "Path to the later readiness JSON report")
+  .option("--json", "Emit JSON output", false)
+  .option("--fail-on-regression", "Exit with code 1 when any check regressed", false)
+  .action(async (baseline: string, candidate: string, opts: { json: boolean; failOnRegression: boolean }) => {
+    const { compareReadinessCommand } = await import("./commands/readiness-compare.js");
+    process.exit(compareReadinessCommand(baseline, candidate, opts));
+  });
 
 program.parseAsync().catch((err) => {
   console.error(err);

@@ -95,3 +95,23 @@ The JSON output preserves exact decimal amount and deadline strings:
 ```json
 {"chain":"ethereum","adapter":"observedFromEthereumEvent","sourceChain":"ethereum","orderId":"42","sender":"0x1111111111111111111111111111111111111111","beneficiary":"0x2222222222222222222222222222222222222222","token":"0x3333333333333333333333333333333333333333","amount":"9007199254740993","safetyDeposit":"7","hashlock":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","timelock":"1700000000001","observation":"123"}
 ```
+
+## Comparing Readiness Reports
+
+To see which checks regressed between two operator runs (even when both runs report the same overall `ready` flag), save each report and compare them offline:
+
+```bash
+pnpm start readiness --json > before.json
+# ...change configuration...
+pnpm start readiness --json > after.json
+
+pnpm start readiness-compare before.json after.json
+pnpm start readiness-compare before.json after.json --json --fail-on-regression
+```
+
+`readiness-compare` makes no RPC calls and reads no environment variables. It validates both files (shape, check IDs, statuses, and that both reports are for the same `network`), matches checks by `id`, and ranks statuses `fail < warn < ok`:
+
+* **Regressions / improvements**: a check whose status got worse / better.
+* **Added / missing**: a check ID present only in the second / first report.
+
+Output contains only check IDs, statuses, the network and counts; labels, details, addresses and URLs from the files are never printed. Exit codes: `0` compared (also when regressions exist, unless `--fail-on-regression` is set), `1` regression found with `--fail-on-regression`, `2` invalid input. `readiness` without `--json` behaves exactly as before.
