@@ -172,6 +172,35 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     }
   });
 
+  // Read-only duration breakdown over applied transitions. Refused attempts
+  // are excluded and the response contains only public state/time fields.
+  router.get("/orders/:id/durations", async (req, res, next) => {
+    const id = req.params.id;
+    const rawReference = req.query.referenceTimestamp;
+    let referenceTimestamp = Math.floor(Date.now() / 1000);
+    if (rawReference !== undefined) {
+      const parsed = Number(rawReference);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        res.status(400).json({
+          error: "invalid_reference_timestamp",
+          message: "referenceTimestamp must be a non-negative integer Unix timestamp"
+        });
+        return;
+      }
+      referenceTimestamp = parsed;
+    }
+    try {
+      const durations = await orders.getDurations(id, referenceTimestamp);
+      if (!durations) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      res.json(durations);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   // Refused transitions for an order, with their stable failure codes.
   router.get("/orders/:id/rejected-transitions", async (req, res, next) => {
     const id = req.params.id;
@@ -249,6 +278,7 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     // cursor from another user, network or direction filter is a hard error
     // rather than a silently short page.
     let before: Pick<HistoryCursor, "createdAt" | "publicId"> | undefined;
+    let snapshotId: number | undefined;
     const cursorParam = req.query.cursor;
     if (cursorParam !== undefined) {
       const validation = validateHistoryCursor(cursorParam, { user: address, network, direction });
@@ -257,13 +287,23 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
         return;
       }
       before = { createdAt: validation.cursor.createdAt, publicId: validation.cursor.publicId };
+      snapshotId = validation.cursor.snapshotId;
     }
 
     try {
       // Fetch one extra row to learn whether another page exists. Guessing from
       // `count === limit` would leave a "Load More" button pointing at an
       // empty page.
-      const rows = await orders.history(address, limit + 1, before, direction);
+      const historyPage = await orders.historyPage(
+        address,
+        limit + 1,
+        before,
+        snapshotId,
+        cursorParam === undefined,
+        direction
+      );
+      const rows = historyPage.rows;
+      const nextSnapshotId = cursorParam === undefined ? historyPage.snapshotId : snapshotId;
       const hasMore = rows.length > limit;
       const page = hasMore ? rows.slice(0, limit) : rows;
       const last = page[page.length - 1];
@@ -275,7 +315,8 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
               publicId: last.publicId,
               user: address,
               network,
-              direction
+              direction,
+              ...(typeof nextSnapshotId === "number" ? { snapshotId: nextSnapshotId } : {})
             })
           : null;
 

@@ -16,6 +16,38 @@ bridge.
 - Provides a `/api/orders/history?address=...` endpoint the frontend
   consumes for transaction history.
 
+### Consistent order-history pagination
+
+`GET /api/orders/history` uses a versioned opaque `nextCursor`. The initial
+page captures the highest matching internal order id in the same query; later
+pages keep that upper boundary and use `(created_at, public_id)` as a stable
+newest-first keyset. New orders announced after the initial page are therefore
+excluded, including orders created in the same second. Cursors are scoped to
+the requested address and coordinator network. Existing version-1 cursors
+remain accepted for clients already paging when the coordinator is upgraded;
+new requests receive version-2 cursors with the snapshot boundary.
+
+This is a bounded view, not a long-lived database transaction: deleting an
+order after the first page removes it from later pages, which may consequently
+be empty. Such a final response has `hasMore: false` and `nextCursor: null`.
+
+For example, with four existing orders ordered newest-first and a page size of
+two, the first request returns `[newest-1, newest-2]` and a cursor. If a fifth
+order is announced before the next request, following that cursor still returns
+`[older-1, older-2]`; the new order is not included or duplicated:
+
+```bash
+curl -sS --get 'http://localhost:3001/api/orders/history' \
+  --data-urlencode 'address=0x1111111111111111111111111111111111111111' \
+  --data-urlencode 'limit=2'
+
+# Copy pagination.nextCursor from the first response:
+curl -sS --get 'http://localhost:3001/api/orders/history' \
+  --data-urlencode 'address=0x1111111111111111111111111111111111111111' \
+  --data-urlencode 'limit=2' \
+  --data-urlencode 'cursor=<nextCursor from first response>'
+```
+
 ## What this service deliberately does NOT do
 
 - Hold user funds. Ever. Every cross-chain movement is gated by

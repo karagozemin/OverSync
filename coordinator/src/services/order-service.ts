@@ -5,6 +5,7 @@ import {
   OrdersRepository,
   type OrderRow,
   type OrderSnapshot,
+  type OrderHistoryPage,
   type OrderRejectedTransition,
   type AnnounceOrderInput,
   type OrderMetrics,
@@ -31,6 +32,10 @@ import {
   QuoteAmountMismatchError,
   QuoteTermsMismatchError
 } from "./quote-service.js";
+import {
+  reduceOrderStateDurations,
+  type OrderDurationBreakdown
+} from "./order-durations.js";
 import { loadConfig } from "../config.js";
 import {
   validateTimelocksAtCreation,
@@ -231,7 +236,19 @@ export interface OrderService {
     before?: { createdAt: number; publicId: string },
     direction?: Direction
   ): Promise<OrderRow[]>;
+  historyPage(
+    address: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot?: boolean,
+    direction?: Direction
+  ): Promise<OrderHistoryPage>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
+  getDurations(
+    publicId: string,
+    referenceTimestamp?: number
+  ): Promise<OrderDurationBreakdown | null>;
   getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
   findByHashlock(hashlock: string): Promise<OrderRow | null>;
   findByPreimage(preimage: string): Promise<OrderRow | null>;
@@ -363,8 +380,43 @@ export class OrderService {
     return this.repo.findByAddressPage(address, limit, before, direction);
   }
 
+  historyPage(
+    address: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot = false,
+    direction?: Direction
+  ): Promise<OrderHistoryPage> {
+    return this.repo.findByAddressHistoryPage(address, limit, before, snapshotId, captureSnapshot, direction);
+  }
+
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {
     return this.repo.getTransitions(publicId);
+  }
+
+  /**
+   * Read-only duration breakdown over applied transition summaries. Refused
+   * attempts are excluded because `getTransitions` returns applied summaries
+   * only. Returns null when the order does not exist.
+   */
+  async getDurations(
+    publicId: string,
+    referenceTimestamp: number = Math.floor(Date.now() / 1000)
+  ): Promise<OrderDurationBreakdown | null> {
+    const order = await this.repo.findByPublicId(publicId);
+    if (!order) return null;
+    const transitions = await this.repo.getTransitions(publicId);
+    const reduced = reduceOrderStateDurations(transitions, referenceTimestamp);
+    return {
+      orderId: order.publicId,
+      currentState: reduced.currentState ?? order.status,
+      referenceTimestamp,
+      completedIntervals: reduced.completedIntervals,
+      currentStateEnteredAt: reduced.currentStateEnteredAt,
+      currentStateAgeSeconds: reduced.currentStateAgeSeconds,
+      gaps: reduced.gaps
+    };
   }
 
   /**

@@ -18,6 +18,8 @@ import {
   getEvidenceByContract,
   getEvidenceByChain,
   getEvidenceGeneratedAt,
+  reconcileDeploymentEvidence,
+  deploymentEvidenceReportToJson,
   type DeploymentEvidence,
 } from "../src/index.js";
 
@@ -374,5 +376,104 @@ describe("getEvidenceGeneratedAt()", () => {
   it("returns a valid ISO-8601 date string", () => {
     const ts = getEvidenceGeneratedAt();
     expect(new Date(ts).toString()).not.toBe("Invalid Date");
+  });
+});
+
+describe("reconcileDeploymentEvidence()", () => {
+  const row = (
+    chain: "Ethereum" | "Stellar",
+    contractName: string,
+    network: string,
+    address: string
+  ) => {
+    const isEthereum = chain === "Ethereum";
+    return {
+      chain,
+      network,
+      contractName,
+      address,
+      explorerUrl: "https://example.com",
+      sourcePath: isEthereum ? "contracts/HTLC.sol" : "contracts/htlc.rs",
+      status: "testnet-live",
+      deployedAt: "2026-01-01T00:00:00Z",
+    };
+  };
+
+  it("reports expected address changes for different network IDs", () => {
+    const left = [
+      row("Ethereum", "HTLC", "testnet", "0x" + "1".repeat(40)),
+      row("Ethereum", "ResolverRegistry", "testnet", "0x" + "2".repeat(40)),
+      row("Stellar", "HTLC", "testnet", "C" + "A".repeat(55)),
+      row("Stellar", "ResolverRegistry", "testnet", "C" + "B".repeat(55)),
+    ];
+    const right = left.map((entry) => ({
+      ...entry,
+      network: "mainnet",
+      address:
+        entry.chain === "Ethereum"
+          ? "0x" + (entry.contractName === "HTLC" ? "3" : "4").repeat(40)
+          : "C" + (entry.contractName === "HTLC" ? "C" : "D").repeat(55),
+    }));
+
+    const report = reconcileDeploymentEvidence(left, right);
+    expect(report.environments).toEqual({ left: "testnet", right: "mainnet" });
+    expect(report.components.filter((component) => component.status === "address-change"))
+      .toHaveLength(4);
+  });
+
+  it("distinguishes missing deployments", () => {
+    const left = [
+      row("Ethereum", "HTLC", "testnet", "0x" + "1".repeat(40)),
+      row("Ethereum", "ResolverRegistry", "testnet", "0x" + "2".repeat(40)),
+    ];
+    const right = [
+      row("Ethereum", "HTLC", "mainnet", "0x" + "3".repeat(40)),
+    ];
+    const report = reconcileDeploymentEvidence(left, right);
+    expect(report.components).toContainEqual(expect.objectContaining({
+      chainFamily: "evm",
+      role: "resolver-registry",
+      status: "missing",
+      missingFrom: "right",
+    }));
+  });
+
+  it("is invariant to reversed input ordering", () => {
+    const left = [row("Ethereum", "HTLC", "testnet", "0x" + "1".repeat(40))];
+    const right = [row("Ethereum", "HTLC", "mainnet", "0x" + "2".repeat(40))];
+    const forward = reconcileDeploymentEvidence(left, right);
+    const reversed = reconcileDeploymentEvidence(right, left);
+
+    expect(forward.components.map(({ chainFamily, role, status }) =>
+      ({ chainFamily, role, status }))).toEqual(
+      reversed.components.map(({ chainFamily, role, status }) =>
+        ({ chainFamily, role, status }))
+        .map((component) => ({ ...component, status: component.status === "address-change" ? "address-change" : component.status }))
+    );
+  });
+
+  it("reports ambiguous duplicate roles", () => {
+    const left = [
+      row("Ethereum", "HTLC", "testnet", "0x" + "1".repeat(40)),
+      row("Ethereum", "HTLC", "testnet", "0x" + "2".repeat(40)),
+    ];
+    const right = [row("Ethereum", "HTLC", "mainnet", "0x" + "3".repeat(40))];
+    const report = reconcileDeploymentEvidence(left, right);
+    expect(report.components).toContainEqual(expect.objectContaining({
+      chainFamily: "evm",
+      role: "htlc",
+      status: "ambiguous",
+      ambiguousIn: "left",
+    }));
+  });
+
+  it("serializes only public report fields", () => {
+    const report = reconcileDeploymentEvidence(
+      [row("Ethereum", "HTLC", "testnet", "0x" + "1".repeat(40))],
+      [row("Ethereum", "HTLC", "mainnet", "0x" + "2".repeat(40))]
+    );
+    const json = deploymentEvidenceReportToJson(report);
+    expect(json).not.toContain("rpc");
+    expect(json).not.toContain("private");
   });
 });
