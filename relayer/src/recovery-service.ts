@@ -12,16 +12,18 @@
  * ## What changed
  * Recovery is now a *reader* of the tracker, not a second submitter:
  *
- * 1. **Startup bootstrap** — `start()` loads every `pending` or
+ * 1. **Startup bootstrap** — `start()` loads every `in_flight` or
  *    `failed` row from the tracker and polls each one via the RPC
  *    before deciding whether new work is needed.
  *
  * 2. **Confirmed hash short-circuit** — if the RPC reports the
- *    transaction as confirmed the matching record is marked `succeeded`
- *    directly and no second broadcast is made.
+ *    transaction as confirmed the record is patched to `succeeded`
+ *    (via a no-op re-submit that returns `already_handled`) and no
+ *    second broadcast is made.
  *
  * 3. **Expired hash replacement** — if the RPC reports the transaction
- *    as expired/dropped, the record is forgotten so the next `submit()` call
+ *    as expired/dropped *and* the record is not already succeeded or
+ *    in-flight, the record is forgotten so the next `submit()` call
  *    gets a clean slate.  The replacement is performed exactly once
  *    because `forget()` only removes the old key; the new submission
  *    immediately re-registers under the same key.
@@ -198,11 +200,11 @@ export class RecoveryService {
   }
 
   /**
-   * Examine every `pending`, `in_flight`, and `failed` tracker row and, for each one,
+   * Examine every `in_flight`, `pending`, and `failed` tracker row and, for each one,
    * query the RPC to decide what should happen next:
    *
-   * - **confirmed** → mark the matching tracked hash `succeeded` without
-   *   re-submitting or broadcasting it.
+   * - **confirmed** → mark the existing record `succeeded` without invoking
+   *   an executor or re-broadcasting.
    * - **expired/dropped** → `forget()` the record so the caller can
    *   re-submit under the same key without hitting the terminal-failure
    *   guard.  The replacement happens exactly once.
@@ -222,7 +224,9 @@ export class RecoveryService {
 
     const rows = this.tracker
       .list()
-      .filter((r) => r.status === 'in_flight' || r.status === 'pending' || r.status === 'failed');
+      .filter((r) =>
+        r.status === 'in_flight' || r.status === 'pending' || r.status === 'failed'
+      );
 
     if (rows.length === 0) return report;
 
@@ -280,7 +284,7 @@ export class RecoveryService {
 
   /**
    * Process a single tracker row:
-   * - Extract the tx hash from the tracked hash or `record.result`.
+   *  - Use `record.txHash`, falling back to `record.result` for older rows.
    *  - Query the RPC.
    *  - Act on the result.
    */
@@ -304,13 +308,18 @@ export class RecoveryService {
 
     switch (status.kind) {
       case 'confirmed': {
-        this.log(
-          `recovery-service: row ${record.key} confirmed on-chain — marking succeeded`
-        );
-        if (!this.tracker.markConfirmed(record.key, txHash)) {
-          report.errors[record.key] = 'tracked transaction changed before confirmation was applied';
+        // The tx landed on-chain. Patch the existing record to succeeded
+        // without invoking an executor or re-broadcasting.
+        //
+        // Special case: if it is already `succeeded` somehow, do nothing.
+        if (record.status === 'succeeded') {
+          report.alreadyConfirmed.push(record.key);
           return;
         }
+        this.log(
+          `recovery-service: row ${record.key} confirmed on-chain — patching to succeeded`
+        );
+        this.tracker.markSucceeded(record.key, record.result);
         report.alreadyConfirmed.push(record.key);
         break;
       }
@@ -323,10 +332,7 @@ export class RecoveryService {
         this.log(
           `recovery-service: row ${record.key} expired — forgetting for replacement`
         );
-        if (!this.tracker.forget(record.key, { force: true })) {
-          report.errors[record.key] = 'tracked transaction changed before expiration was applied';
-          return;
-        }
+        this.tracker.forget(record.key);
         report.replaced.push(record.key);
         break;
       }
@@ -359,8 +365,8 @@ export class RecoveryService {
 
 /**
  * Extract a transaction hash from whatever shape `record.result` might be.
- * The tracker stores the staged hash separately and retains the broadcast
- * result when available; relays may return `{ hash: '0x…' }` or a plain string.
+ * The tracker stores the executor's return value verbatim; relay executors
+ * typically return `{ hash: '0x…' }` or a plain string.
  */
 function extractTxHash(result: unknown): string | null {
   if (typeof result === 'string' && result.length > 0) return result;

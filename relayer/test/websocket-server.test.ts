@@ -466,9 +466,9 @@ describe("FusionWebSocketServer subscription limits", () => {
     expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "invalid" }))
       .toThrow(/Invalid WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION/);
     expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "0" }))
-      .toThrow(/must be a positive integer/i);
+      .toThrow(/Must be a positive integer/);
     expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "-10" }))
-      .toThrow(/must be a positive integer/i);
+      .toThrow(/Must be a positive integer/);
   });
 
   describe("duplicate subscription handling", () => {
@@ -1072,13 +1072,13 @@ describe("FusionWebSocketServer subscription limits", () => {
       const { socket, client } = connect(server, ALLOWED);
       expect(client).not.toBeNull();
 
-      // Fill to capacity with 8 events and 2 order filters
+      // Fill to capacity with events only
       socket.emit("message", JSON.stringify({
         id: "1",
         method: "subscribe",
         params: {
           events: Object.values(EventType).slice(0, 8),
-          orderHashes: ["0xinitial-a", "0xinitial-b"]
+          orderHashes: ["0x1", "0x2"]
         }
       }));
       expect(JSON.parse(socket.sent[0]).result.subscriptionCount).toBe(10);
@@ -1114,9 +1114,9 @@ describe("FusionWebSocketServer subscription limits", () => {
   describe("limit validation", () => {
     it("validates constructor limit as positive integer", () => {
       expect(() => new FusionWebSocketServer(0, [ALLOWED], 0))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
       expect(() => new FusionWebSocketServer(0, [ALLOWED], -5))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
     });
 
     it("validates constructor limit as whole integer", () => {
@@ -1135,16 +1135,16 @@ describe("FusionWebSocketServer subscription limits", () => {
 
     it("validates environment limit as positive integer", () => {
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "0" }))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "-100" }))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
     });
 
     it("validates environment limit as whole integer", () => {
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "10.5" }))
-        .toThrow(/not a valid integer.*non-numeric characters/);
+        .toThrow(/must be a whole integer/);
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "99.999" }))
-        .toThrow(/not a valid integer.*non-numeric characters/);
+        .toThrow(/must be a whole integer/);
     });
 
     it("rejects exceeds safe integer bounds", () => {

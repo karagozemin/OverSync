@@ -148,8 +148,9 @@ Both avatars should show connected with the network badge "Sepolia" /
 The frontend calls `POST /api/orders/announce` on the coordinator
 [`coordinator/src/server/routes/orders.ts`](../coordinator/src/server/routes/orders.ts).
 
-The coordinator generates a random 32-byte secret, computes
-`sha256(secret)`, stores the hashlock, and returns an `order` object
+The demo generates a random 32-byte secret and computes the V2
+order-bound hashlock `sha256(uint256(orderId, 32-byte big-endian) || secret)`.
+The coordinator stores the announced hashlock and returns an `order` object
 with a `publicId` and recommended timelocks:
 
 - **Source timelock:** 24 hours (ETH side)

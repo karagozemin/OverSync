@@ -906,7 +906,6 @@ export class RelaySubmissionTracker {
     record.result = result;
     record.completedAt = this.cfg.now();
     delete record.lastError;
-    delete record.terminalReason;
     this.persist();
     this.emit('success', record);
     this.cfg.logger?.log?.(
@@ -1115,21 +1114,6 @@ export class RelaySubmissionTracker {
   }
 
   /**
-   * Mark a stored transaction as confirmed by an independent recovery poll.
-   * The hash must still match the tracked record so a stale poll cannot settle
-   * a replacement submission for the same action.
-   */
-  markConfirmed(actionOrKey: RelayAction | string, txHash: string): boolean {
-    const key = typeof actionOrKey === 'string' ? actionOrKey : computeSubmissionKey(actionOrKey);
-    const record = this.records.get(key);
-    if (!record || record.txHash !== txHash) return false;
-    if (record.status !== 'succeeded') {
-      this.settleSuccess(record, record.result, { duplicate: false, reconciled: true });
-    }
-    return true;
-  }
-
-  /**
    * Drop a single record to allow a manual re-submission.
    *
    * `succeeded` and `pending` records are refused by default: forgetting them
@@ -1149,6 +1133,21 @@ export class RelaySubmissionTracker {
     }
     this.records.delete(key);
     this.persist();
+    return true;
+  }
+
+  /** Mark a hash as confirmed by an independent recovery check. */
+  markSucceeded(actionOrKey: RelayAction | string, result: unknown): boolean {
+    const key = typeof actionOrKey === 'string' ? actionOrKey : computeSubmissionKey(actionOrKey);
+    const record = this.records.get(key);
+    if (!record) return false;
+    record.status = 'succeeded';
+    record.result = result;
+    record.completedAt = this.cfg.now();
+    delete record.lastError;
+    this.inflight.delete(key);
+    this.persist();
+    this.emit('success', record);
     return true;
   }
 

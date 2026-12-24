@@ -17,6 +17,7 @@ const keyset = {
   user: USER,
   network: "testnet" as const
 };
+const snapshotKeyset = { ...keyset, snapshotId: 42 };
 
 const scope = { user: USER, network: "testnet" as const };
 
@@ -48,6 +49,11 @@ describe("encodeHistoryCursor", () => {
       encodeHistoryCursor(keyset)
     );
   });
+
+  it("round-trips the snapshot boundary in the current cursor version", () => {
+    const encoded = encodeHistoryCursor(snapshotKeyset);
+    expect(decodeHistoryCursor(encoded)).toEqual(snapshotKeyset);
+  });
 });
 
 describe("decodeHistoryCursor", () => {
@@ -72,28 +78,61 @@ describe("decodeHistoryCursor", () => {
   });
 
   it("rejects an unsupported version", () => {
-    const encoded = token({ v: CURSOR_VERSION + 1, c: 1, p: PUBLIC_ID, u: USER, n: "testnet" });
+    const encoded = token({ v: CURSOR_VERSION + 1, c: 1, p: PUBLIC_ID, u: USER, n: "testnet", d: null });
     expect(decodeHistoryCursor(encoded)).toBeNull();
+  });
+
+  it("rejects a current-version cursor without a valid snapshot boundary", () => {
+    for (const snapshotId of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        decodeHistoryCursor(
+          token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "testnet", s: snapshotId })
+        )
+      ).toBeNull();
+    }
   });
 
   it("rejects a public id that is not 32 lowercase hex chars", () => {
     for (const bad of ["", "abc", PUBLIC_ID.toUpperCase(), "0x" + PUBLIC_ID, "g".repeat(32)]) {
-      expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: 1, p: bad, u: USER, n: "testnet" }))).toBeNull();
+      expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: 1, p: bad, u: USER, n: "testnet", d: null }))).toBeNull();
     }
   });
 
   it("rejects a non-integer or negative timestamp", () => {
     for (const bad of [1.5, -1, "1700000000", null, Number.NaN]) {
-      expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: bad, p: PUBLIC_ID, u: USER, n: "testnet" }))).toBeNull();
+      expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: bad, p: PUBLIC_ID, u: USER, n: "testnet", d: null }))).toBeNull();
     }
   });
 
   it("rejects an unknown network", () => {
-    expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "devnet" }))).toBeNull();
+    expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "devnet", d: null }))).toBeNull();
   });
 
   it("rejects a payload with a missing user", () => {
-    expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, n: "testnet" }))).toBeNull();
+    expect(decodeHistoryCursor(token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, n: "testnet", d: null }))).toBeNull();
+  });
+
+  it("round-trips each direction", () => {
+    for (const direction of ["eth_to_xlm", "xlm_to_eth"] as const) {
+      expect(decodeHistoryCursor(encodeHistoryCursor({ ...keyset, direction }))).toEqual({
+        ...keyset,
+        direction
+      });
+    }
+  });
+
+  it("rejects a current-version payload with a missing or unknown direction", () => {
+    const payload = { v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "testnet" };
+    expect(decodeHistoryCursor(token({ ...payload, d: null }))).not.toBeNull();
+    expect(decodeHistoryCursor(token(payload))).toBeNull();
+    for (const bad of ["", "ETH_TO_XLM", "sideways", 1, ["eth_to_xlm"]]) {
+      expect(decodeHistoryCursor(token({ ...payload, d: bad }))).toBeNull();
+    }
+  });
+
+  it("rejects a version 1 payload that claims a direction", () => {
+    const forged = token({ v: 1, c: 1, p: PUBLIC_ID, u: USER, n: "testnet", d: "eth_to_xlm" });
+    expect(decodeHistoryCursor(forged)).toBeNull();
   });
 
   it("rejects a JSON scalar", () => {
@@ -104,10 +143,10 @@ describe("decodeHistoryCursor", () => {
 
 describe("validateHistoryCursor", () => {
   it("accepts a cursor issued for the same user and network", () => {
-    const result = validateHistoryCursor(encodeHistoryCursor(keyset), scope);
+    const result = validateHistoryCursor(encodeHistoryCursor(snapshotKeyset), scope);
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.cursor).toEqual(keyset);
+      expect(result.cursor).toEqual(snapshotKeyset);
     }
   });
 
@@ -123,6 +162,32 @@ describe("validateHistoryCursor", () => {
     const result = validateHistoryCursor(mainnet, scope);
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.reason).toBe("network_mismatch");
+  });
+
+  it("only accepts a cursor under the direction filter it was minted with", () => {
+    const filters = [undefined, "eth_to_xlm", "xlm_to_eth"] as const;
+    for (const minted of filters) {
+      for (const requested of filters) {
+        const result = validateHistoryCursor(
+          encodeHistoryCursor({ ...keyset, direction: minted }),
+          { ...scope, direction: requested }
+        );
+        expect(result.ok, `${minted} -> ${requested}`).toBe(minted === requested);
+        if (!result.ok) expect(result.reason).toBe("direction_mismatch");
+      }
+    }
+  });
+
+  it("accepts a legacy version 1 cursor only for an unfiltered request", () => {
+    const legacy = token({ v: 1, c: keyset.createdAt, p: PUBLIC_ID, u: USER, n: "testnet" });
+
+    const unfiltered = validateHistoryCursor(legacy, scope);
+    expect(unfiltered.ok).toBe(true);
+    if (unfiltered.ok) expect(unfiltered.cursor).toEqual(keyset);
+
+    const filtered = validateHistoryCursor(legacy, { ...scope, direction: "eth_to_xlm" });
+    expect(filtered.ok).toBe(false);
+    if (!filtered.ok) expect(filtered.reason).toBe("direction_mismatch");
   });
 
   it("compares the user case-insensitively", () => {
@@ -141,5 +206,31 @@ describe("validateHistoryCursor", () => {
   it("carries a message suitable for surfacing to the user", () => {
     const result = validateHistoryCursor("nonsense", scope);
     if (!result.ok) expect(result.message).toMatch(/cursor/i);
+  });
+});
+
+describe("cursor date range binding", () => {
+  it("round-trips a cursor with a date range", () => {
+    const ranged = { ...keyset, from: 1_699_000_000, to: 1_700_000_000 };
+    expect(decodeHistoryCursor(encodeHistoryCursor(ranged))).toEqual(ranged);
+  });
+
+  it("rejects a cursor whose range differs from the request", () => {
+    const ranged = encodeHistoryCursor({ ...keyset, from: 1, to: 2 });
+    const result = validateHistoryCursor(ranged, { ...scope, from: 2, to: 3 });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("filter_mismatch");
+  });
+
+  it("rejects a bounded cursor on an unbounded request", () => {
+    const ranged = encodeHistoryCursor({ ...keyset, from: 1, to: 2 });
+    const result = validateHistoryCursor(ranged, scope);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toBe("filter_mismatch");
+  });
+
+  it("rejects a cursor with a non-integer bound", () => {
+    const bad = token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "testnet", f: 1.5 });
+    expect(decodeHistoryCursor(bad)).toBeNull();
   });
 });

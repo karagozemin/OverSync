@@ -182,6 +182,9 @@ import ClientSubscriptionManager from './client-subscriptions.js';
 
 
 
+// Phase 5: Recovery System imports
+import RecoveryService from './recovery-service.js';
+
 // Stellar SDK will be imported dynamically when needed
 
 // Phase 8: Monitoring System imports
@@ -1867,10 +1870,10 @@ async function initializeRelayer() {
               amount: xlmAmount,
             },
             relaySubmissionTracker,
-            () => ({
-              txHash: transaction.hash().toString('hex'),
+            () => stageStellarTransaction({
+              server,
+              transaction,
               network: dynamicNetwork,
-              broadcast: () => server.submitTransaction(transaction),
             })
           );
           payoutResult = submission.result;
@@ -3342,6 +3345,22 @@ console.log('✅ Phase 4: Event System initialized');
 // ===== PHASE 3.5: RESOLVER INTEGRATION INITIALIZATION =====
 
 
+
+// ===== PHASE 5: RECOVERY SYSTEM INITIALIZATION =====
+
+// Initialize the tracker-aware recovery service. It is intentionally not
+// started here; the existing relay paths continue to own their execution.
+void new RecoveryService(
+  relaySubmissionTracker,
+  { getTxStatus: async () => ({ kind: 'unknown' }) },
+  {
+    expectedChains: ['ethereum', 'stellar'],
+    pollingIntervalMs: 0,
+    logger: console,
+  }
+);
+
+console.log('✅ Phase 5: Recovery System initialized');
 
 // ===== PHASE 4: EVENT SYSTEM ENDPOINTS =====
 

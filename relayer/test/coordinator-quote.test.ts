@@ -17,18 +17,11 @@ const quote = (validUntil: number): QuoteResponse => ({
 } as QuoteResponse);
 
 const action: RelayAction = {
+  kind: 'eth->xlm',
   orderId: 'order-1',
-  side: 'eth_to_xlm',
-  action: 'claim',
   chain: 'stellar',
   amount: '1000',
 };
-
-const staged = <R>(broadcast: () => Promise<R>) => () => ({
-  txHash: 'tx-1',
-  network: 'testnet',
-  broadcast,
-});
 
 function coordinatorResponse(overrides: Record<string, unknown> = {}): Response {
   return new Response(JSON.stringify({
@@ -56,12 +49,17 @@ describe('QuoterService coordinator quote gate', () => {
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
     const executor = vi.fn().mockResolvedValue({ hash: 'tx-1' });
+    const stager = () => ({
+      txHash: 'tx-1',
+      network: 'testnet',
+      broadcast: executor,
+    });
 
     const first = await service.submitIfCoordinatorQuoteMatches(
-      quote(expiresAt), 'coord-quote-1', action, tracker, staged(executor)
+      quote(expiresAt), 'coord-quote-1', action, tracker, stager
     );
     const second = await service.submitIfCoordinatorQuoteMatches(
-      quote(expiresAt), 'coord-quote-1', action, tracker, staged(executor)
+      quote(expiresAt), 'coord-quote-1', action, tracker, stager
     );
 
     expect(first.status).toBe('succeeded');
@@ -75,9 +73,14 @@ describe('QuoterService coordinator quote gate', () => {
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
     const executor = vi.fn();
+    const stager = () => ({
+      txHash: 'tx-1',
+      network: 'testnet',
+      broadcast: executor,
+    });
 
     await expect(service.submitIfCoordinatorQuoteMatches(
-      quote(Date.now() + 30_000), 'coord-quote-1', action, tracker, staged(executor)
+      quote(Date.now() + 30_000), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
     expect(executor).not.toHaveBeenCalled();
@@ -96,9 +99,14 @@ describe('QuoterService coordinator quote gate', () => {
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
     const executor = vi.fn();
+    const stager = () => ({
+      txHash: 'tx-1',
+      network: 'testnet',
+      broadcast: executor,
+    });
 
     await expect(service.submitIfCoordinatorQuoteMatches(
-      quote(expiresAt), 'coord-quote-1', action, tracker, staged(executor)
+      quote(expiresAt), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
     expect(executor).not.toHaveBeenCalled();
@@ -113,9 +121,14 @@ describe('QuoterService coordinator quote gate', () => {
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
     const executor = vi.fn();
+    const stager = () => ({
+      txHash: 'tx-1',
+      network: 'testnet',
+      broadcast: executor,
+    });
 
     await expect(service.submitIfCoordinatorQuoteMatches(
-      quote(localExpiry), 'coord-quote-1', action, tracker, staged(executor)
+      quote(localExpiry), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
     expect(executor).not.toHaveBeenCalled();
@@ -132,9 +145,14 @@ describe('QuoterService coordinator quote gate', () => {
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
     const executor = vi.fn();
+    const stager = () => ({
+      txHash: 'tx-1',
+      network: 'testnet',
+      broadcast: executor,
+    });
 
     await expect(service.submitIfCoordinatorQuoteMatches(
-      quote(Date.now() + 30_000), 'coord-quote-1', action, tracker, staged(executor)
+      quote(Date.now() + 30_000), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
     expect(executor).not.toHaveBeenCalled();

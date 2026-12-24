@@ -105,7 +105,7 @@ export class QuoterService {
     coordinatorQuoteId: string | undefined,
     action: RelayAction,
     tracker: RelaySubmissionTracker,
-    stager: RelayStager<R>
+    executor: RelayStager<R>
   ) {
     return tracker.submit(action, async () => {
       if (!quote || !coordinatorQuoteId) {
@@ -169,7 +169,7 @@ export class QuoterService {
         throw new RelayRefusalError('COORDINATOR_QUOTE_MISMATCH');
       }
 
-      return stager();
+      return executor();
     });
   }
 

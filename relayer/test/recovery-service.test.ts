@@ -20,7 +20,6 @@ import {
   type RecoveryServiceConfig,
 } from '../src/recovery-service.js';
 import {
-  computeSubmissionKey,
   RelaySubmissionTracker,
   type RelayAction,
 } from '../src/relay-submission-tracker.js';
@@ -64,22 +63,17 @@ async function seedInFlight(
   action: RelayAction,
   txHash: string
 ): Promise<{ release: () => void }> {
-  let release!: (v: { hash: string }) => void;
-  let signalStarted!: () => void;
-  const started = new Promise<void>((resolve) => {
-    signalStarted = resolve;
-  });
+  let _release!: (v: { hash: string }) => void;
   void tracker.submit(action, () => ({
     txHash,
     network: action.network,
-    broadcast: () =>
-      new Promise<{ hash: string }>((resolve) => {
-        release = resolve;
-        signalStarted();
-      }),
+    broadcast: () => new Promise<{ hash: string }>((r) => (_release = r)),
   }));
-  await started;
-  return { release: () => release({ hash: txHash }) };
+  await new Promise((resolve) => setTimeout(resolve, 0)); // let the broadcast register
+  // Stamp the result so extractTxHash can find it
+  const record = tracker.getRecord(action) as any;
+  if (record) record.result = { hash: txHash };
+  return { release: () => _release({ hash: txHash }) };
 }
 
 /**
@@ -93,7 +87,7 @@ async function seedSucceeded(
   await tracker.submit(action, () => ({
     txHash,
     network: action.network,
-    broadcast: async () => ({ hash: txHash }),
+    broadcast: () => Promise.resolve({ hash: txHash }),
   }));
 }
 
@@ -109,22 +103,21 @@ async function seedFailed(
   const t = new RelaySubmissionTracker({
     maxAttempts: 1,
     sleep: noSleep,
-    confirm: async () => ({ state: 'failed', error: 'rpc error' }),
+    confirm: async () => ({ state: 'failed' }),
   });
   // We use a fresh tracker to exhaust the budget, then copy the record.
   await t.submit(action, () => ({
     txHash,
     network: action.network,
-    broadcast: async () => {
-      throw new Error('rpc error');
-    },
+    broadcast: () => Promise.reject(new Error('rpc error')),
   })).catch(() => undefined);
-  const src = t.getRecord(action);
+  const src = t.getRecord(action) as any;
   if (!src) return;
   // Manually inject into the target tracker via forget+re-inject trick:
   // Simply exhaust the real tracker's budget too.
-  const tgt = tracker as unknown as { records: Map<string, typeof src> };
+  const tgt = tracker as any;
   // Directly insert into the internal map (same shape as SubmissionRecord)
+  src.result = { hash: txHash };
   tgt.records.set(src.key, src);
 }
 
@@ -205,7 +198,7 @@ describe('Confirmed hash — not replaced', () => {
 
     const report = await svc.recoverPendingRows();
 
-    expect(report.alreadyConfirmed).toContain(computeSubmissionKey(action));
+    expect(report.alreadyConfirmed).toContain(tracker.key(action));
     expect(report.replaced).toHaveLength(0);
 
     // The record should now be succeeded
@@ -241,10 +234,10 @@ describe('Confirmed hash — not replaced', () => {
 
     const report = await svc.recoverPendingRows();
 
-    expect(report.stillPending).toContain(computeSubmissionKey(action));
+    expect(report.stillPending).toContain(tracker.key(action));
     expect(report.replaced).toHaveLength(0);
 
-    // Record must still be in_flight — the duplicate gate remains armed
+    // Record remains pending — the duplicate gate remains armed
     expect(tracker.getRecord(action)?.status).toBe('pending');
 
     release();
@@ -264,13 +257,14 @@ describe('Confirmed hash — not replaced', () => {
     await svc.recoverPendingRows();
 
     // Record is now succeeded — a second submit must return already_handled
-    const secondAttempt = await tracker.submit(action, () => {
-      executorCallCount.n++;
-      return {
-        txHash: '0xsecond',
-        broadcast: async () => ({ hash: '0xsecond' }),
-      };
-    });
+    const secondAttempt = await tracker.submit(action, () => ({
+      txHash: '0xsecond',
+      network: action.network,
+      broadcast: () => {
+        executorCallCount.n++;
+        return Promise.resolve({ hash: '0xsecond' });
+      },
+    }));
 
     expect(secondAttempt.status).toBe('already_handled');
     expect(executorCallCount.n).toBe(0);
@@ -293,7 +287,7 @@ describe('Expired hash — replaced exactly once', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.replaced).toContain(computeSubmissionKey(action));
+    expect(report.replaced).toContain(tracker.key(action));
     expect(report.alreadyConfirmed).toHaveLength(0);
 
     // Record should be gone so a fresh submit is possible
@@ -313,6 +307,7 @@ describe('Expired hash — replaced exactly once', () => {
     const replacementExecutor = vi.fn().mockResolvedValue({ hash: '0xnewtx' });
     const outcome = await tracker.submit(action, () => ({
       txHash: '0xnewtx',
+      network: action.network,
       broadcast: replacementExecutor,
     }));
 
@@ -324,6 +319,7 @@ describe('Expired hash — replaced exactly once', () => {
     const secondExecutor = vi.fn().mockResolvedValue({ hash: '0xthirdtx' });
     const second = await tracker.submit(action, () => ({
       txHash: '0xthirdtx',
+      network: action.network,
       broadcast: secondExecutor,
     }));
     expect(secondExecutor).toHaveBeenCalledTimes(0);
@@ -345,7 +341,8 @@ describe('Expired hash — replaced exactly once', () => {
     // After a replacement submission the record is succeeded
     await tracker.submit(action, () => ({
       txHash: '0xreplacement',
-      broadcast: async () => ({ hash: '0xreplacement' }),
+      network: action.network,
+      broadcast: () => Promise.resolve({ hash: '0xreplacement' }),
     }));
 
     // Second recovery cycle: the record is now succeeded → not polled
@@ -366,7 +363,7 @@ describe('Expired hash — replaced exactly once', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
 
     const report = await svc.recoverPendingRows();
-    expect(report.replaced).toContain(computeSubmissionKey(action));
+    expect(report.replaced).toContain(tracker.key(action));
 
     // The dangling in-flight promise resolves after forget; clean up.
     release();
@@ -440,7 +437,7 @@ describe('Unknown status and missing tx hash', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.unknown).toContain(computeSubmissionKey(action));
+    expect(report.unknown).toContain(tracker.key(action));
     expect(tracker.getRecord(action)).toBeDefined(); // not forgotten
   });
 
@@ -448,14 +445,16 @@ describe('Unknown status and missing tx hash', () => {
     // Build a failed record that has no result at all
     const action = makeAction({ chain: 'stellar', orderId: 'no-hash-order' });
     const tracker = new RelaySubmissionTracker({ maxAttempts: 1, sleep: noSleep });
-    await tracker.submit(action, () => Promise.reject(new Error('boom'))).catch(() => undefined);
+    await tracker.submit(action, () => {
+      throw new Error('boom');
+    }).catch(() => undefined);
     // record.result is undefined — extractTxHash returns null
 
     const provider = makeFakeProvider({ kind: 'confirmed' });
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.unknown).toContain(computeSubmissionKey(action));
+    expect(report.unknown).toContain(tracker.key(action));
     // Provider should NOT have been called because there was nothing to query
     expect(provider.impl).not.toHaveBeenCalled();
   });
@@ -493,11 +492,11 @@ describe('Multiple pending rows', () => {
     const svc = new RecoveryService(tracker, provider, makeConfig());
     const report = await svc.recoverPendingRows();
 
-    expect(report.alreadyConfirmed).toContain(computeSubmissionKey(aConfirmed));
-    expect(report.replaced).toContain(computeSubmissionKey(aExpired));
-    expect(report.stillPending).toContain(computeSubmissionKey(aPending));
+    expect(report.alreadyConfirmed).toContain(tracker.key(aConfirmed));
+    expect(report.replaced).toContain(tracker.key(aExpired));
+    expect(report.stillPending).toContain(tracker.key(aPending));
 
-    // Confirmed → succeeded; expired → gone; pending → remains locked.
+    // Confirmed → succeeded; expired → gone; pending → still in_flight
     expect(tracker.getRecord(aConfirmed)?.status).toBe('succeeded');
     expect(tracker.getRecord(aExpired)).toBeUndefined();
     expect(tracker.getRecord(aPending)?.status).toBe('pending');

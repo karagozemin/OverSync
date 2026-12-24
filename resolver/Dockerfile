@@ -1,20 +1,23 @@
 FROM node:22-alpine AS builder
-WORKDIR /workspace
-RUN corepack enable
-COPY . .
-RUN pnpm install --filter @oversync/resolver... --frozen-lockfile
-RUN pnpm --filter @oversync/resolver... build
+WORKDIR /app
+RUN corepack enable && corepack prepare pnpm@8.15.0 --activate
+
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY packages/sdk/package.json packages/sdk/package.json
+COPY packages/sdk/tsconfig.json packages/sdk/tsconfig.json
+COPY packages/sdk/src packages/sdk/src
+COPY resolver/package.json resolver/package.json
+COPY resolver/tsconfig.json resolver/tsconfig.json
+COPY resolver/src resolver/src
+
+RUN pnpm install --frozen-lockfile --filter @oversync/resolver...
+RUN pnpm --filter @oversync/sdk build
+RUN pnpm --filter @oversync/resolver build
+RUN pnpm deploy --filter @oversync/resolver --prod /app/deploy
 
 FROM node:22-alpine AS runtime
 WORKDIR /app
-ENV NODE_ENV=production
-COPY --from=builder /workspace/node_modules/.pnpm ./node_modules/.pnpm
-COPY --from=builder /workspace/resolver/package.json ./resolver/package.json
-COPY --from=builder /workspace/resolver/dist ./resolver/dist
-COPY --from=builder /workspace/resolver/node_modules ./resolver/node_modules
-COPY --from=builder /workspace/packages/sdk/package.json ./packages/sdk/package.json
-COPY --from=builder /workspace/packages/sdk/dist ./packages/sdk/dist
-COPY --from=builder /workspace/packages/sdk/node_modules ./packages/sdk/node_modules
+COPY --from=builder /app/deploy ./
 # Standard OCI labels (issue #400). Declared after the last RUN so a new
 # revision does not invalidate cached layers. CI overrides the defaults with
 # --build-arg; enforced by scripts/lib/dockerfile-oci-labels.mjs.
@@ -26,6 +29,6 @@ LABEL org.opencontainers.image.source="${OCI_SOURCE}" \
       org.opencontainers.image.version="${OCI_VERSION}" \
       org.opencontainers.image.licenses="MIT"
 USER node
-WORKDIR /app/resolver
+ENV NODE_ENV=production
 ENTRYPOINT ["node", "dist/index.js"]
 CMD ["run"]

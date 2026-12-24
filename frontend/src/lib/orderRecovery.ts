@@ -1,22 +1,27 @@
-import { reconcileOrderHistory } from './orderHistory';
+/**
+ * orderRecovery.ts
+ *
+ * Frontend-side recovery of pending/refundable swaps from the coordinator
+ * API. This is what lets a user close the tab (or lose localStorage) and
+ * still see — and refund — their in-flight orders after reconnecting a
+ * wallet.
+ *
+ * The coordinator's `/api/orders/history` endpoint only accepts a single
+ * `address` query param and matches it against either side of the order
+ * (`src_address` OR `dst_address`). Since a swap always has one Ethereum
+ * address and one Stellar address, recovering "everything for this user"
+ * means issuing one request per connected address and merging the results.
+ *
+ * No RPC calls are made here — everything comes from the coordinator's
+ * persisted order state.
+ */
 
-export type OrderStatus = string;
-
-export const STATUS_TO_STEP: Record<string, number> = {
-  pending: 0,
-  src_locked: 1,
-  escrowed: 1,
-  dst_locked: 2,
-  secret_revealed: 3,
-  claimed: 3,
-  completed: 4,
-  failed: -1,
-  refunded: -1,
-};
+import { isTestnet } from '../config/networks';
 
 export interface Transaction {
   id: string;
   txHash: string;
+  coordinatorOrderId?: string;
   fromNetwork: string;
   toNetwork: string;
   fromToken: string;
@@ -25,211 +30,419 @@ export interface Transaction {
   estimatedAmount: string;
   status: 'pending' | 'completed' | 'cancelled' | 'failed';
   timestamp: number;
-  direction: 'eth-to-xlm' | 'xlm-to-eth';
   ethTxHash?: string;
   stellarTxHash?: string;
   ethAddress?: string;
   stellarAddress?: string;
+  direction: 'eth-to-xlm' | 'xlm-to-eth';
+  /** sha256 hashlock as returned by the coordinator, when known. */
   hashlock?: string;
-  onChainOrderId?: string;
-  htlcContractAddress?: string;
+  // Refund support
+  // ETH-side refund metadata (eth-to-xlm; populated when ETH is locked on-chain)
+  onChainOrderId?: string; // bytes32 hex (v1) or uint256 string (v2)
+  htlcContractAddress?: string; // contract holding the locked ETH
   htlcContractMode?: 'v1-mainnet-htlc' | 'v2-escrow';
   timelockUnixSeconds?: number;
   amountWei?: string;
+  // Generic refund tracking (works for both directions)
   refundTxHash?: string;
-  refundNetwork?: 'ethereum' | 'stellar';
+  refundNetwork?: 'ethereum' | 'stellar'; // which chain the refund lives on
   refundedAt?: number;
   autoRefundFailed?: boolean;
   autoRefundError?: string;
   networkMode?: 'mainnet' | 'testnet';
 }
 
-export type RecoveredOrder = Transaction;
-
-type JsonRecord = Record<string, unknown>;
-
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
+export interface RecoveryAddresses {
+  ethAddress?: string;
+  stellarAddress?: string;
 }
 
-function isTransaction(value: unknown): value is Transaction {
-  return (
-    isRecord(value) &&
-    typeof value.id === 'string' &&
-    typeof value.txHash === 'string' &&
-    typeof value.fromNetwork === 'string' &&
-    typeof value.toNetwork === 'string' &&
-    (value.direction === 'eth-to-xlm' || value.direction === 'xlm-to-eth')
-  );
+// Hash patterns that indicate fabricated/demo data, used to filter out legacy
+// entries persisted by older builds. New entries can never match these
+// because v2 only stores real on-chain hashes returned from the coordinator.
+const KNOWN_FAKE_HASHES = new Set([
+  '0x1234567890abcdef1234567890abcdef12345678',
+  '0xabcdef1234567890abcdef1234567890abcdef12',
+  '0x9876543210fedcba9876543210fedcba98765432',
+  '0x0000000000000000000000000000000000000000000000000000000000000000',
+  '0x0000000000000000000000000000000000000000',
+]);
+
+export function isRealHash(hash?: string): boolean {
+  if (!hash) return true;
+  if (KNOWN_FAKE_HASHES.has(hash)) return false;
+  if (hash.startsWith('mock_')) return false;
+  if (hash.startsWith('placeholder')) return false;
+  if (/^0x0+$/.test(hash)) return false;
+  return true;
 }
 
-function orderStatus(status: unknown): Transaction['status'] {
-  if (status === 'completed' || status === 'claimed') return 'completed';
-  if (status === 'refunded' || status === 'cancelled') return 'cancelled';
-  if (status === 'failed' || status === 'expired') return 'failed';
-  return 'pending';
+export function isRealTransaction(tx: Transaction): boolean {
+  return isRealHash(tx.txHash) && isRealHash(tx.ethTxHash) && isRealHash(tx.stellarTxHash);
 }
 
-function readableAmount(value: unknown, asset: unknown): string {
-  if (typeof value !== 'string' && typeof value !== 'number') return '0';
-  const raw = String(value);
-  if (!/^\d+$/.test(raw)) return raw;
-  const token = typeof asset === 'string' ? asset.toUpperCase() : '';
-  const decimals = token === 'XLM' ? 7 : token === 'USDC' || token === 'USDT' ? 6 : 18;
-  const padded = raw.padStart(decimals + 1, '0');
-  const integer = padded.slice(0, -decimals);
-  const fraction = padded.slice(-decimals).replace(/0+$/, '');
-  return fraction ? `${integer}.${fraction}` : integer;
-}
-
-function isEthereumChain(chain: unknown): boolean {
-  return typeof chain === 'string' && /ethereum|evm/i.test(chain);
-}
-
-function isStellarChain(chain: unknown): boolean {
-  return typeof chain === 'string' && /stellar|xlm/i.test(chain);
-}
-
-function networkLabel(chain: unknown, networkMode: 'mainnet' | 'testnet'): string {
-  if (isEthereumChain(chain)) return networkMode === 'testnet' ? 'ETH Sepolia' : 'Ethereum Mainnet';
-  if (isStellarChain(chain)) return networkMode === 'testnet' ? 'Stellar Testnet' : 'Stellar';
-  return typeof chain === 'string' ? chain : 'Unknown network';
-}
-
-export function mapCoordinatorOrderToTransaction(
-  value: unknown,
-  networkMode: 'mainnet' | 'testnet' = 'testnet',
-): Transaction {
-  if (isTransaction(value)) return value;
-  if (!isRecord(value) || typeof value.id !== 'string') {
-    throw new Error('Coordinator returned an invalid order.');
+/**
+ * Map a raw coordinator order (as serialised by
+ * `coordinator/src/server/routes/orders.ts`) into the UI's `Transaction`
+ * shape. Locally-created transactions are passed through unchanged (they
+ * already have `fromToken`/`fromNetwork`).
+ */
+export function mapCoordinatorOrderToTransaction(order: any): Transaction {
+  if (order.fromToken || order.fromNetwork) {
+    return order as Transaction;
   }
 
-  const src = isRecord(value.src) ? value.src : {};
-  const dst = isRecord(value.dst) ? value.dst : {};
-  const secret = isRecord(value.secret) ? value.secret : {};
-  if (
-    value.direction !== 'eth_to_xlm' &&
-    value.direction !== 'xlm_to_eth' &&
-    value.direction !== 'eth-to-xlm' &&
-    value.direction !== 'xlm-to-eth'
-  ) {
-    throw new Error('Coordinator returned an order with an unsupported direction.');
+  const isEthToXlm = order.direction === 'eth_to_xlm' || order.direction === 'eth-to-xlm';
+  const isTestnetMode = isTestnet();
+
+  let status: Transaction['status'] = 'pending';
+  if (order.status === 'completed') {
+    status = 'completed';
+  } else if (order.status === 'failed' || order.status === 'expired') {
+    status = 'failed';
+  } else if (order.status === 'refunded') {
+    status = 'cancelled';
   }
-  const direction: Transaction['direction'] =
-    value.direction === 'xlm_to_eth' || value.direction === 'xlm-to-eth'
-      ? 'xlm-to-eth'
-      : 'eth-to-xlm';
-  const sourceIsEthereum = isEthereumChain(src.chain);
-  const destinationIsEthereum = isEthereumChain(dst.chain);
-  const ethLeg = sourceIsEthereum ? src : destinationIsEthereum ? dst : {};
-  const stellarLeg = isStellarChain(src.chain) ? src : isStellarChain(dst.chain) ? dst : {};
-  const ethTxHash = typeof ethLeg.lockTx === 'string' ? ethLeg.lockTx : undefined;
-  const stellarTxHash = typeof stellarLeg.lockTx === 'string' ? stellarLeg.lockTx : undefined;
-  const sourceChain = direction === 'eth-to-xlm' ? src : dst;
-  const destinationChain = direction === 'eth-to-xlm' ? dst : src;
-  const sourceAsset = direction === 'eth-to-xlm' ? src.asset : dst.asset;
-  const destinationAsset = direction === 'eth-to-xlm' ? dst.asset : src.asset;
-  const lockHash = (direction === 'eth-to-xlm' ? ethTxHash : stellarTxHash) ?? ethTxHash ?? stellarTxHash;
-  const createdAt = typeof value.createdAt === 'number' ? value.createdAt : Date.now();
-  const updatedAt = typeof value.updatedAt === 'number' ? value.updatedAt : createdAt;
-  const timestamp = updatedAt < 1_000_000_000_000 ? updatedAt * 1_000 : updatedAt;
-  const revealedTx = typeof secret.revealedTx === 'string' ? secret.revealedTx : undefined;
-  const actualNetworkMode =
-    value.networkMode === 'mainnet' || value.networkMode === 'testnet' ? value.networkMode : networkMode;
+
+  const srcAmount = order.src?.amount
+    ? (isEthToXlm ? parseFloat(order.src.amount) / 1e18 : parseFloat(order.src.amount) / 1e7).toString()
+    : '0';
+  const dstAmount = order.dst?.amount
+    ? (isEthToXlm ? parseFloat(order.dst.amount) / 1e7 : parseFloat(order.dst.amount) / 1e18).toString()
+    : '0';
 
   return {
-    id: value.id,
-    txHash: lockHash ?? value.id,
-    fromNetwork: networkLabel(sourceChain.chain, actualNetworkMode),
-    toNetwork: networkLabel(destinationChain.chain, actualNetworkMode),
-    fromToken: typeof sourceAsset === 'string' ? sourceAsset : 'Unknown',
-    toToken: typeof destinationAsset === 'string' ? destinationAsset : 'Unknown',
-    amount: readableAmount(sourceChain.amount, sourceAsset),
-    estimatedAmount: readableAmount(destinationChain.amount, destinationAsset),
-    status: orderStatus(value.status),
-    timestamp,
-    direction,
-    ethTxHash,
-    stellarTxHash,
-    ethAddress: typeof ethLeg.address === 'string' ? ethLeg.address : undefined,
-    stellarAddress: typeof stellarLeg.address === 'string' ? stellarLeg.address : undefined,
-    hashlock: typeof value.hashlock === 'string' ? value.hashlock : undefined,
-    onChainOrderId:
-      (typeof ethLeg.orderId === 'string' && ethLeg.orderId) ||
-      (typeof stellarLeg.orderId === 'string' && stellarLeg.orderId) ||
-      undefined,
-    timelockUnixSeconds:
-      typeof sourceChain.timelock === 'number' ? sourceChain.timelock : undefined,
-    refundTxHash: revealedTx,
-    refundNetwork: revealedTx ? (revealedTx.startsWith('0x') ? 'ethereum' : 'stellar') : undefined,
-    networkMode: actualNetworkMode,
+    id: order.id,
+    coordinatorOrderId: order.id,
+    txHash: order.src?.lockTx || order.id,
+    fromNetwork: isEthToXlm
+      ? (isTestnetMode ? 'ETH Sepolia' : 'ETH Mainnet')
+      : (isTestnetMode ? 'Stellar Testnet' : 'Stellar Mainnet'),
+    toNetwork: isEthToXlm
+      ? (isTestnetMode ? 'Stellar Testnet' : 'Stellar Mainnet')
+      : (isTestnetMode ? 'ETH Sepolia' : 'ETH Mainnet'),
+    fromToken: isEthToXlm ? 'ETH' : 'XLM',
+    toToken: isEthToXlm ? 'XLM' : 'ETH',
+    amount: srcAmount,
+    estimatedAmount: dstAmount,
+    status,
+    timestamp: order.createdAt ? order.createdAt * 1000 : Date.now(),
+    ethTxHash: isEthToXlm ? order.src?.lockTx : order.dst?.lockTx,
+    stellarTxHash: isEthToXlm ? order.dst?.lockTx : order.src?.lockTx,
+    ethAddress: isEthToXlm ? order.src?.address : order.dst?.address,
+    stellarAddress: isEthToXlm ? order.dst?.address : order.src?.address,
+    direction: isEthToXlm ? 'eth-to-xlm' : 'xlm-to-eth',
+    hashlock: order.hashlock,
+    onChainOrderId: order.src?.orderId,
+    htlcContractAddress: order.src?.chain === 'ethereum' ? order.resolver : undefined,
+    htlcContractMode: order.src?.safetyDeposit ? 'v2-escrow' : 'v1-mainnet-htlc',
+    timelockUnixSeconds: order.src?.timelock,
+    amountWei: order.src?.amount,
+    refundTxHash: order.status === 'refunded' ? order.secret?.revealedTx : undefined,
+    refundNetwork: isEthToXlm ? 'ethereum' : 'stellar',
+    refundedAt: order.status === 'refunded' ? order.updatedAt * 1000 : undefined,
+    networkMode: isTestnetMode ? 'testnet' : 'mainnet',
   };
 }
 
-export function isRealHash(hash: string | null | undefined): boolean {
-  if (!hash) return true;
-  const normalized = hash.toLowerCase();
-  return (
-    !normalized.startsWith('mock_') &&
-    !normalized.startsWith('demo_') &&
-    normalized !== '0x1234567890abcdef1234567890abcdef12345678' &&
-    !/^0x0+$/.test(normalized)
-  );
-}
-
-export function isRealTransaction(value: unknown): value is Transaction {
-  if (!isTransaction(value)) return false;
-  return [value.txHash, value.ethTxHash, value.stellarTxHash, value.refundTxHash].every(
-    (hash) => typeof hash !== 'string' || isRealHash(hash),
-  );
-}
-
-export function mergeTransactions(local: Transaction[], remote: Transaction[]): Transaction[] {
-  return reconcileOrderHistory(local, remote);
-}
-
-export function shouldAdvanceTimeline(currentStep: number, newStatus: OrderStatus): boolean {
-  const newStep = STATUS_TO_STEP[newStatus];
-  return newStep !== undefined && newStep > currentStep;
-}
-
-export function getStepFromStatus(status: OrderStatus): number | undefined {
-  return STATUS_TO_STEP[status];
-}
-
+/**
+ * Fetch every order the coordinator knows about for the connected
+ * addresses. Issues one request per address (the coordinator only
+ * supports a single `address` filter) and merges/dedupes the raw results
+ * by `id` before mapping them into `Transaction`s.
+ *
+ * Throws if every request fails so callers can fall back to cached data.
+ */
 export async function fetchCoordinatorOrders(
-  apiBaseUrl: string,
-  addresses: { ethAddress?: string; stellarAddress?: string },
-  fetchImpl: typeof fetch = fetch,
+  apiBase: string,
+  addresses: RecoveryAddresses,
+  fetchImpl: typeof fetch = fetch
 ): Promise<Transaction[]> {
-  const connectedAddresses = [addresses.ethAddress, addresses.stellarAddress].filter(
-    (address): address is string => Boolean(address),
+  const targets = [addresses.ethAddress, addresses.stellarAddress].filter(
+    (a): a is string => Boolean(a)
   );
-  const results: Transaction[][] = [];
-  const errors: unknown[] = [];
+  if (targets.length === 0) return [];
 
-  for (const address of connectedAddresses) {
-    try {
-      const params = new URLSearchParams({ address });
-      const response = await fetchImpl(`${apiBaseUrl}/api/orders/history?${params}`);
-      const body: unknown = await response.json().catch(() => null);
-      if (!response.ok) throw new Error(`Coordinator returned ${response.status}`);
-      const orders = isRecord(body) && Array.isArray(body.transactions) ? body.transactions : [];
-      results.push(
-        orders
-          .map((order) => mapCoordinatorOrderToTransaction(order))
-          .filter(isRealTransaction),
-      );
-    } catch (error) {
-      errors.push(error);
+  const settled = await Promise.allSettled(
+    targets.map(async (address) => {
+      const params = new URLSearchParams({ address, limit: '50' });
+      const res = await fetchImpl(`${apiBase}/api/orders/history?${params.toString()}`);
+      if (!res.ok) throw new Error(`Coordinator returned ${res.status}`);
+      const body = await res.json();
+      return Array.isArray(body?.transactions) ? body.transactions : [];
+    })
+  );
+
+  const failures = settled.filter((s): s is PromiseRejectedResult => s.status === 'rejected');
+  if (failures.length === settled.length) {
+    // Every request failed — surface the first error so callers can fall
+    // back to the local cache instead of silently showing an empty list.
+    throw failures[0].reason;
+  }
+
+  const byId = new Map<string, any>();
+  for (const result of settled) {
+    if (result.status !== 'fulfilled') continue;
+    for (const order of result.value) {
+      if (order?.id) byId.set(order.id, order);
     }
   }
 
-  if (results.length === 0 && errors.length > 0) {
-    throw new Error('Could not recover transaction history from the coordinator.');
+  return Array.from(byId.values())
+    .map(mapCoordinatorOrderToTransaction)
+    .filter(isRealTransaction);
+}
+
+/**
+ * Build the set of identifiers a transaction can be recognised by. Two
+ * transactions that share any signal are considered the same underlying
+ * order — this is what lets a locally-created pending swap (which only
+ * knows its `id`/tx hashes) merge cleanly with the richer record the
+ * coordinator returns after recovery (which also carries `hashlock` and
+ * `onChainOrderId`).
+ */
+function transactionSignals(tx: Transaction): string[] {
+  const signals: string[] = [`id:${tx.id}`];
+  if (tx.hashlock) signals.push(`hashlock:${tx.hashlock}`);
+  if (tx.onChainOrderId) signals.push(`orderid:${tx.onChainOrderId}`);
+  if (tx.txHash && isRealHash(tx.txHash)) signals.push(`tx:${tx.txHash}`);
+  if (tx.ethTxHash && isRealHash(tx.ethTxHash)) signals.push(`tx:${tx.ethTxHash}`);
+  if (tx.stellarTxHash && isRealHash(tx.stellarTxHash)) signals.push(`tx:${tx.stellarTxHash}`);
+  return signals;
+}
+
+/**
+ * Merge locally-created transactions with orders recovered from the
+ * coordinator, de-duplicating by hashlock / on-chain order id / tx hash
+ * (falling back to `id`). When both sides describe the same order, the
+ * coordinator's version wins since it reflects authoritative on-chain
+ * state (lock tx hashes, timelocks, refund status, etc).
+ *
+ * Order is preserved by most recent `timestamp` first.
+ */
+export function mergeTransactions(local: Transaction[], remote: Transaction[]): Transaction[] {
+  const merged: Transaction[] = [];
+  const signalToIndex = new Map<string, number>();
+
+  const upsert = (tx: Transaction) => {
+    const signals = transactionSignals(tx);
+    let index = -1;
+    for (const signal of signals) {
+      const existing = signalToIndex.get(signal);
+      if (
+        existing !== undefined &&
+        (!tx.coordinatorOrderId ||
+          !merged[existing].coordinatorOrderId ||
+          tx.coordinatorOrderId === merged[existing].coordinatorOrderId)
+      ) {
+        index = existing;
+        break;
+      }
+    }
+
+    if (index === -1) {
+      index = merged.length;
+      merged.push(tx);
+    } else {
+      merged[index] = { ...merged[index], ...tx };
+    }
+
+    for (const signal of signals) {
+      signalToIndex.set(signal, index);
+    }
+  };
+
+  for (const tx of local) upsert(tx);
+  for (const tx of remote) upsert(tx);
+
+  return merged.sort((a, b) => b.timestamp - a.timestamp);
+}
+
+export interface OrderLeg {
+  chain: 'ethereum' | 'stellar';
+  address: string;
+  asset: string;
+  amount: string;
+  safetyDeposit?: string;
+  orderId?: string | null;
+  lockTx?: string | null;
+  lockBlock?: number | null;
+  timelock?: number | null;
+}
+
+export type RecoveredOrderStatus =
+  | 'announced'
+  | 'src_locked'
+  | 'dst_locked'
+  | 'secret_revealed'
+  | 'completed'
+  | 'refunded'
+  | 'failed'
+  | 'expired';
+
+export interface RecoveredOrder {
+  id: string;
+  direction: 'eth_to_xlm' | 'xlm_to_eth';
+  status: RecoveredOrderStatus;
+  hashlock: string;
+  src: OrderLeg;
+  dst: OrderLeg;
+  secret?: {
+    revealed: boolean;
+    preimage: string | null;
+    revealedTx?: string | null;
+  };
+  resolver?: string | null;
+  createdAt: number;
+  updatedAt: number;
+  networkMode?: 'testnet' | 'mainnet';
+  isStale?: boolean;
+}
+
+export const ACTIVE_ORDER_ID_KEY = 'oversync_active_order_id';
+export const ACTIVE_ORDER_DATA_KEY = 'oversync_active_order_data';
+
+const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
+
+export function resolveApiBaseUrl(): string {
+  if (typeof import.meta !== 'undefined' && (import.meta as any).env) {
+    if ((import.meta as any).env.PROD) return '';
+    if ((import.meta as any).env.VITE_API_BASE_URL) {
+      return (import.meta as any).env.VITE_API_BASE_URL;
+    }
   }
-  const byId = new Map<string, Transaction>();
-  for (const transaction of results.flat()) byId.set(transaction.id, transaction);
-  return [...byId.values()].sort((left, right) => right.timestamp - left.timestamp);
+  return PRODUCTION_API_BASE_URL;
+}
+
+export function getActiveOrderId(): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return localStorage.getItem(ACTIVE_ORDER_ID_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveOrderId(id: string | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (id) {
+      localStorage.setItem(ACTIVE_ORDER_ID_KEY, id);
+    } else {
+      localStorage.removeItem(ACTIVE_ORDER_ID_KEY);
+    }
+  } catch {
+    // Ignore localStorage errors
+  }
+}
+
+export function clearActiveOrderId(): void {
+  setActiveOrderId(null);
+}
+
+export function getActiveOrder(): RecoveredOrder | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(ACTIVE_ORDER_DATA_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as RecoveredOrder;
+  } catch {
+    return null;
+  }
+}
+
+export function setActiveOrder(order: RecoveredOrder | null): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (order) {
+      localStorage.setItem(ACTIVE_ORDER_DATA_KEY, JSON.stringify(order));
+      localStorage.setItem(ACTIVE_ORDER_ID_KEY, order.id);
+    } else {
+      localStorage.removeItem(ACTIVE_ORDER_DATA_KEY);
+    }
+  } catch {
+    // Ignore localStorage errors
+  }
+}
+
+export function clearActiveOrder(): void {
+  setActiveOrder(null);
+  clearActiveOrderId();
+}
+
+/**
+ * Fetch an order by publicId from the coordinator / relayer API.
+ */
+export async function fetchOrderById(
+  id: string,
+  options?: { baseUrl?: string; signal?: AbortSignal }
+): Promise<RecoveredOrder | null> {
+  const baseUrl = options?.baseUrl !== undefined ? options.baseUrl : resolveApiBaseUrl();
+  const url = `${baseUrl}/api/orders/${encodeURIComponent(id)}`;
+
+  const response = await fetch(url, {
+    method: 'GET',
+    headers: {
+      Accept: 'application/json',
+    },
+    signal: options?.signal,
+  });
+
+  if (!response.ok) {
+    if (response.status === 404) {
+      return null;
+    }
+    throw new Error(`Coordinator returned error status ${response.status}`);
+  }
+
+  const data = (await response.json()) as RecoveredOrder;
+  return data;
+}
+
+/**
+ * Validates that a response for `responseOrderId` should replace current order,
+ * ignoring any late response for an older or different order id.
+ */
+export function isResponseForCurrentOrder(
+  currentOrderId: string | null,
+  responseOrderId: string
+): boolean {
+  if (!currentOrderId) return false;
+  return currentOrderId.trim().toLowerCase() === responseOrderId.trim().toLowerCase();
+}
+
+/**
+ * Manages request sequencing and tracks current order id to reject
+ * out-of-order or late arriving responses.
+ */
+export class OrderRecoveryTracker {
+  private currentId: string | null = null;
+  private sequence: number = 0;
+
+  startRequest(orderId: string): number {
+    this.currentId = orderId;
+    this.sequence += 1;
+    return this.sequence;
+  }
+
+  isCurrent(orderId: string, seq?: number): boolean {
+    if (!this.currentId) return false;
+    if (this.currentId.toLowerCase() !== orderId.toLowerCase()) {
+      return false;
+    }
+    if (seq !== undefined && seq !== this.sequence) {
+      return false;
+    }
+    return true;
+  }
+
+  getCurrentId(): string | null {
+    return this.currentId;
+  }
+
+  reset(): void {
+    this.currentId = null;
+    this.sequence += 1;
+  }
 }

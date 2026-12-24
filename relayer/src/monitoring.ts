@@ -5,6 +5,7 @@
 
 import { EventEmitter } from 'events';
 import { getCurrentTimestamp } from './utils.js';
+import { gasPriceTracker, type GasFeeTrends } from './gas-tracker.js';
 
 export interface HealthMetrics {
   uptime: number;
@@ -16,6 +17,7 @@ export interface HealthMetrics {
   network: NetworkMetrics;
   database: DatabaseMetrics;
   performance: PerformanceMetrics;
+  gasFeeTrends: GasFeeTrends;
 }
 
 export interface ServiceHealth {
@@ -141,6 +143,7 @@ export class UptimeMonitor extends EventEmitter {
         throughput: 0,
         latency: { p50: 0, p95: 0, p99: 0 },
       },
+      gasFeeTrends: gasPriceTracker.getFeeTrends(),
     };
   }
 
@@ -205,6 +208,7 @@ export class UptimeMonitor extends EventEmitter {
       const now = getCurrentTimestamp();
       this.metrics.uptime = now - this.startTime;
       this.metrics.timestamp = now;
+      this.metrics.gasFeeTrends = gasPriceTracker.getFeeTrends();
 
       // Collect system metrics
       await this.collectSystemMetrics();
@@ -393,7 +397,10 @@ export class UptimeMonitor extends EventEmitter {
    * Get current metrics
    */
   getMetrics(): HealthMetrics {
-    return { ...this.metrics };
+    return {
+      ...this.metrics,
+      gasFeeTrends: gasPriceTracker.getFeeTrends(),
+    };
   }
 
   /**

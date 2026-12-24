@@ -25,7 +25,7 @@ export function normalizeIp(raw: string): string | undefined {
   if (!mapped) return normalized;
   const highHex = mapped[1];
   const lowHex = mapped[2];
-  if (highHex === undefined || lowHex === undefined) return normalized;
+  if (!highHex || !lowHex) return undefined;
   const high = Number.parseInt(highHex, 16);
   const low = Number.parseInt(lowHex, 16);
   return [high >> 8, high & 255, low >> 8, low & 255].join(".");
@@ -50,15 +50,16 @@ function forwardedAddress(entry: string): string | undefined {
   const fields = entry.split(";").filter((field) => /^\s*for\s*=/i.test(field));
   if (fields.length !== 1) return undefined;
   const field = fields[0];
-  return field?.slice(field.indexOf("=") + 1);
+  if (!field) return undefined;
+  return field.slice(field.indexOf("=") + 1);
 }
 
 export function resolveClientIp(
   req: { headers: IncomingHttpHeaders; socket: { remoteAddress?: string } },
-  policy?: TrustedProxyPolicy,
+  policy?: TrustedProxyPolicy
 ): string {
   const peer = normalizeIp(req.socket.remoteAddress ?? "");
-  if (!peer || !policy?.peers.has(peer)) return peer ?? "unknown";
+  if (!peer || !policy || !policy.peers.has(peer)) return peer ?? "unknown";
 
   const value = req.headers[policy.header];
   if (typeof value !== "string") return peer;
@@ -67,9 +68,9 @@ export function resolveClientIp(
 
   let selected = peer;
   for (let i = chain.length - 1; i >= 0 && policy.peers.has(selected); i--) {
-    const forwarded = chain[i];
-    if (forwarded === undefined) break;
-    const observed = policy.header === "forwarded" ? forwardedAddress(forwarded) : forwarded;
+    const entry = chain[i];
+    if (entry === undefined) break;
+    const observed = policy.header === "forwarded" ? forwardedAddress(entry) : entry;
     const address = observed === undefined ? undefined : normalizeIp(observed);
     if (!address) break;
     selected = address;
