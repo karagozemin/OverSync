@@ -6,6 +6,7 @@ import { OrderEventApplier } from "./order-events.js";
 import { decodeSorobanOrderEvent } from "./soroban-events.js";
 import type { ChainEventProcessor } from "../services/chain-events.js";
 import { createSorobanRpcClient, type SorobanRpcClient } from "../soroban-rpc.js";
+import { ListenerProgress } from "./listener-progress.js";
 
 /**
  * Polls the Soroban RPC for HTLC contract events, decodes the `created` /
@@ -22,6 +23,7 @@ export class SorobanListener {
   private resumeLedger: number | undefined;
   private lastLedger = 0;
   private stopped = false;
+  private readonly progress = new ListenerProgress("soroban");
 
   constructor(
     private readonly cfg: CoordinatorConfig,
@@ -53,6 +55,7 @@ export class SorobanListener {
     if (this.events) {
       const saved = await this.events.resume("soroban", this.networkId);
       if (saved) {
+        this.progress.resume(saved.position);
         this.cursor = saved.cursor ?? undefined;
         this.resumeLedger = saved.cursor ? undefined : saved.position;
       }
@@ -69,8 +72,9 @@ export class SorobanListener {
       try {
         const latest = await this.server.getLatestLedger();
         listenerLastBlock.set({ chain: "soroban" }, latest.sequence);
+        this.progress.observeHead(latest.sequence);
         const startLedger =
-          this.cursor === undefined ? this.resumeLedger ?? latest.sequence - 1 : undefined;
+          this.cursor === undefined ? (this.resumeLedger ?? latest.sequence - 1) : undefined;
         const events = await this.server.getEvents({
           filters: [{ type: "contract", contractIds: [contractId] }],
           startLedger: startLedger,
@@ -86,7 +90,11 @@ export class SorobanListener {
           });
           if (!decoded) {
             this.log.debug(
-              { ledger: ev.ledger, txHash: ev.txHash, topics: ev.topic?.length ?? 0 },
+              {
+                ledger: ev.ledger,
+                txHash: ev.txHash,
+                topics: ev.topic?.length ?? 0
+              },
               "Soroban event ignored (not a lifecycle event)"
             );
             continue;
@@ -104,6 +112,7 @@ export class SorobanListener {
             Math.max(this.lastLedger, latest.sequence),
             this.cursor ?? null
           );
+          this.progress.checkpoint(Math.max(this.lastLedger, latest.sequence));
         }
       } catch (err) {
         this.log.warn({ err }, "Soroban poll failed");

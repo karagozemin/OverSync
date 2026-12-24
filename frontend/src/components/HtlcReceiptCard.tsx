@@ -141,7 +141,11 @@ export default function HtlcReceiptCard({ receipt }: Props) {
           <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
             Lock
           </span>
-          <ExplorerLink url={receipt.lockTx.url} label={receipt.lockTx.label} hash={receipt.lockTx.hash} />
+          {receipt.lockTx ? (
+            <ExplorerLink url={receipt.lockTx.url} label={receipt.lockTx.label} hash={receipt.lockTx.hash} />
+          ) : (
+            <span className="text-[11px] text-slate-500">Unavailable</span>
+          )}
         </div>
         {receipt.claimTx && (
           <div className="flex items-center justify-between rounded-md bg-black/20 px-3 py-1.5">
