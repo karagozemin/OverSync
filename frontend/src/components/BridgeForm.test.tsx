@@ -445,3 +445,83 @@ describe('BridgeForm coordinator health gating', () => {
     }
   });
 });
+
+describe('BridgeForm after a transaction is broadcast', () => {
+  const HASH = '0xfeedface';
+  const ETH = '0x1234567890123456789012345678901234567890';
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    useBackendStatusMock.mockReturnValue(readyStatus);
+    vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.spyOn(global, 'fetch').mockImplementation(async (input) => ({
+      ok: true,
+      status: 200,
+      json: async () =>
+        String(input).includes('/api/orders/create')
+          ? { orderId: 'order-1', approvalTransaction: { to: ETH, value: '0x1', gas: '0x5208' } }
+          : {},
+    }) as Response);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const setWallet = (send: () => Promise<string>) => {
+    const request = vi.fn(async ({ method }: { method: string }) => {
+      if (method === 'eth_chainId') return '0xaa36a7';
+      if (method === 'eth_getBalance') return '0xde0b6b3a7640000';
+      if (method === 'eth_sendTransaction') return send();
+      return null; // no receipt and no mined transaction
+    });
+    Object.defineProperty(window, 'ethereum', { writable: true, value: { request, selectedAddress: ETH } });
+    return request;
+  };
+
+  const confirmTransfer = async () => {
+    render(
+      <BridgeForm
+        ethAddress={ETH}
+        stellarAddress="GABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+        signStellarTransaction={nullSigner}
+        networkState={testnetState}
+      />,
+    );
+    fireEvent.change(screen.getByPlaceholderText('0.0'), { target: { value: '1' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Bridge' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Confirm and sign' }));
+    });
+  };
+
+  const sends = (request: ReturnType<typeof setWallet>) =>
+    request.mock.calls.filter(([args]) => args.method === 'eth_sendTransaction').length;
+
+  test('does not offer another confirm when the receipt never arrives', async () => {
+    vi.useFakeTimers();
+    const request = setWallet(async () => HASH);
+
+    await confirmTransfer();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300_000);
+    });
+
+    expect(screen.getByRole('link', { name: HASH })).toHaveAttribute('href', `https://sepolia.etherscan.io/tx/${HASH}`);
+    expect(screen.getByRole('alert')).toHaveTextContent(/confirmation is still pending/);
+    expect(screen.queryByRole('button', { name: /Confirm and sign/ })).not.toBeInTheDocument();
+    expect(sends(request)).toBe(1);
+  });
+
+  test('offers a retry when the wallet rejects before anything is sent', async () => {
+    setWallet(async () => {
+      throw Object.assign(new Error('User rejected the request.'), { code: 4001 });
+    });
+
+    await confirmTransfer();
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm and sign' })).toBeEnabled());
+    expect(screen.getByRole('alert')).toHaveTextContent(/You rejected the request/);
+  });
+});
