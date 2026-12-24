@@ -78,13 +78,13 @@ export function validateSubscriptionLimit(value: number | string | undefined, so
     // For strings, validate format before parsing to prevent partial numeric values like "123abc"
     const trimmed = value.trim();
     
-    // Check if the string contains only digits (and optional leading + or -)
-    // This prevents parseInt from accepting "123abc" as 123
-    if (!/^[+-]?\d+$/.test(trimmed)) {
+    // Check for a complete decimal token before parsing. Decimals are parsed
+    // and rejected by the whole-integer check below.
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(trimmed)) {
       throw new Error(`${source}: "${value}" is not a valid integer (contains non-numeric characters)`);
     }
     
-    parsed = parseInt(trimmed, 10);
+    parsed = Number(trimmed);
   } else {
     parsed = value;
   }
@@ -101,7 +101,7 @@ export function validateSubscriptionLimit(value: number | string | undefined, so
 
   // Check if it's positive
   if (parsed < 1) {
-    throw new Error(`${source}: "${parsed}" must be a positive integer (at least 1)`);
+    throw new Error(`${source}: "${parsed}" Must be a positive integer (at least 1)`);
   }
 
   // Check if it's within safe integer bounds
