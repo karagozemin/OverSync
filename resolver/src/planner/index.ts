@@ -18,10 +18,13 @@ export interface PlanOptions {
   timelockBufferSeconds?: bigint;
   /** Fee deducted from the destination amount, in basis points. */
   feeBasisPoints?: bigint;
-  /** Inject the plan build time in unix seconds; defaults to wall clock. */
-  nowSeconds?: bigint;
   /** Dry-run mode: never requires private keys. */
   dryRun: boolean;
+  /**
+   * Reference time in unix seconds. Defaults to the wall clock. Offline
+   * evaluation passes a fixed value so the outcome is deterministic.
+   */
+  nowSeconds?: bigint;
 }
 
 const DEFAULT_TIMELOCK_BUFFER = 600n; // 10 minutes
