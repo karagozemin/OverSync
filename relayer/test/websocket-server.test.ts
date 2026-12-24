@@ -319,7 +319,8 @@ describe("FusionWebSocketServer subscription limits", () => {
       id: "1",
       method: "subscribe",
       params: {
-        events: Object.values(EventType).slice(0, 10)
+        events: Object.values(EventType).slice(0, 8),
+        orderHashes: ["0xorder1", "0xorder2"]
       }
     }));
 
@@ -1075,7 +1076,10 @@ describe("FusionWebSocketServer subscription limits", () => {
       socket.emit("message", JSON.stringify({
         id: "1",
         method: "subscribe",
-        params: { events: Object.values(EventType).slice(0, 10) }
+        params: {
+          events: Object.values(EventType).slice(0, 8),
+          orderHashes: ["0x1", "0x2"]
+        }
       }));
       expect(JSON.parse(socket.sent[0]).result.subscriptionCount).toBe(10);
       socket.sent.length = 0;
@@ -1110,9 +1114,9 @@ describe("FusionWebSocketServer subscription limits", () => {
   describe("limit validation", () => {
     it("validates constructor limit as positive integer", () => {
       expect(() => new FusionWebSocketServer(0, [ALLOWED], 0))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
       expect(() => new FusionWebSocketServer(0, [ALLOWED], -5))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
     });
 
     it("validates constructor limit as whole integer", () => {
@@ -1131,9 +1135,9 @@ describe("FusionWebSocketServer subscription limits", () => {
 
     it("validates environment limit as positive integer", () => {
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "0" }))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
       expect(() => getMaxSubscriptionsPerConnection({ WEBSOCKET_MAX_SUBSCRIPTIONS_PER_CONNECTION: "-100" }))
-        .toThrow(/must be a positive integer/);
+        .toThrow(/[Mm]ust be a positive integer/);
     });
 
     it("validates environment limit as whole integer", () => {
