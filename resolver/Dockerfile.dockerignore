@@ -1,0 +1,33 @@
+# Used for builds with the repository root as context (resolver/Dockerfile).
+.git
+**/.env
+**/.env.*
+**/*.env
+**/*.env.*
+**/node_modules
+**/dist
+**/coverage
+**/.coverage
+**/.nyc_output
+**/*.lcov
+**/.cache
+**/.eslintcache
+**/.turbo
+**/.pnpm-store
+**/*.tsbuildinfo
+**/.vscode
+**/.idea
+**/*.code-workspace
+**/.DS_Store
+**/*.log
+**/tmp
+**/temp
+# Workspaces the resolver image does not need.
+frontend
+coordinator
+relayer
+contracts
+stellar
+soroban
+e2e
+docs

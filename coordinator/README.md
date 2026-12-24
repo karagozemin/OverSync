@@ -16,6 +16,38 @@ bridge.
 - Provides a `/api/orders/history?address=...` endpoint the frontend
   consumes for transaction history.
 
+### Consistent order-history pagination
+
+`GET /api/orders/history` uses a versioned opaque `nextCursor`. The initial
+page captures the highest matching internal order id in the same query; later
+pages keep that upper boundary and use `(created_at, public_id)` as a stable
+newest-first keyset. New orders announced after the initial page are therefore
+excluded, including orders created in the same second. Cursors are scoped to
+the requested address and coordinator network. Existing version-1 cursors
+remain accepted for clients already paging when the coordinator is upgraded;
+new requests receive version-2 cursors with the snapshot boundary.
+
+This is a bounded view, not a long-lived database transaction: deleting an
+order after the first page removes it from later pages, which may consequently
+be empty. Such a final response has `hasMore: false` and `nextCursor: null`.
+
+For example, with four existing orders ordered newest-first and a page size of
+two, the first request returns `[newest-1, newest-2]` and a cursor. If a fifth
+order is announced before the next request, following that cursor still returns
+`[older-1, older-2]`; the new order is not included or duplicated:
+
+```bash
+curl -sS --get 'http://localhost:3001/api/orders/history' \
+  --data-urlencode 'address=0x1111111111111111111111111111111111111111' \
+  --data-urlencode 'limit=2'
+
+# Copy pagination.nextCursor from the first response:
+curl -sS --get 'http://localhost:3001/api/orders/history' \
+  --data-urlencode 'address=0x1111111111111111111111111111111111111111' \
+  --data-urlencode 'limit=2' \
+  --data-urlencode 'cursor=<nextCursor from first response>'
+```
+
 ## What this service deliberately does NOT do
 
 - Hold user funds. Ever. Every cross-chain movement is gated by
@@ -135,6 +167,74 @@ DATABASE_URL=postgresql://user:password@localhost:5432/oversync pnpm start
 The schema in `coordinator/migrations/` is applied automatically on startup.
 All migrations are idempotent, so it's safe to run the coordinator against
 an existing database.
+
+## Order history
+
+`GET /api/orders/history` returns one address's orders, newest first
+(`createdAt`, then `id`, both descending).
+
+| Query parameter | Meaning |
+|-----------------|---------|
+| `address` | Required. Matches either leg of the order. `eth` and `stellar` are accepted as aliases. |
+| `direction` | Optional. `eth_to_xlm` or `xlm_to_eth`. Omit it for both directions. |
+| `limit` | Optional page size, 1 to 200. Defaults to 50. |
+| `cursor` | Optional. The `nextCursor` of the previous page, passed back unchanged. |
+| `network` | Optional. Must match the coordinator's network when present. |
+
+The direction filter runs in the database query, before the limit, so
+`limit`, `count` and `hasMore` all refer to matching orders only.
+
+### Two-page example
+
+A wallet has three `xlm_to_eth` orders, mixed in with `eth_to_xlm` ones.
+(Orders are abbreviated here.)
+
+```http
+GET /api/orders/history?address=0x1111...&direction=xlm_to_eth&limit=2
+```
+
+```json
+{
+  "transactions": [
+    { "id": "8888...", "direction": "xlm_to_eth", "createdAt": 1700000000 },
+    { "id": "6666...", "direction": "xlm_to_eth", "createdAt": 1700000000 }
+  ],
+  "pagination": { "limit": 2, "count": 2, "hasMore": true, "nextCursor": "eyJ2Ijoy..." }
+}
+```
+
+Repeat the request with the cursor and the **same** `direction`:
+
+```http
+GET /api/orders/history?address=0x1111...&direction=xlm_to_eth&limit=2&cursor=eyJ2Ijoy...
+```
+
+```json
+{
+  "transactions": [
+    { "id": "4444...", "direction": "xlm_to_eth", "createdAt": 1699999999 }
+  ],
+  "pagination": { "limit": 2, "count": 1, "hasMore": false, "nextCursor": null }
+}
+```
+
+### Changing direction
+
+A cursor is bound to the address, network and direction filter it was issued
+for. Changing, adding or removing `direction` while sending an old cursor
+returns `400`:
+
+```json
+{
+  "error": "invalid_cursor",
+  "reason": "direction_mismatch",
+  "message": "Cursor was issued for a different direction filter"
+}
+```
+
+To switch direction, drop the cursor and start again from the first page.
+Cursors issued before the filter existed remain valid for unfiltered requests
+only.
 
 ## Restart safety (cursors and replay)
 

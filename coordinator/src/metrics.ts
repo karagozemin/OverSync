@@ -39,6 +39,38 @@ export const listenerLastBlock = new Gauge({
   registers: [registry]
 });
 
+/** Chain head observed by a listener, in blocks or ledgers. */
+export const listenerObservedHead = new Gauge({
+  name: "coordinator_listener_observed_head",
+  help: "Latest observed Ethereum block or Soroban ledger",
+  labelNames: ["chain"] as const,
+  registers: [registry]
+});
+
+/** Position whose processing and cursor write both succeeded. */
+export const listenerCheckpointPosition = new Gauge({
+  name: "coordinator_listener_checkpoint_position",
+  help: "Last successfully checkpointed Ethereum block or Soroban ledger",
+  labelNames: ["chain"] as const,
+  registers: [registry]
+});
+
+/** Distance from the observed head to the checkpoint, never negative. */
+export const listenerLag = new Gauge({
+  name: "coordinator_listener_lag",
+  help: "Observed head minus checkpoint in chain blocks or ledgers",
+  labelNames: ["chain"] as const,
+  registers: [registry]
+});
+
+/** Unix time of a successful cursor write in this process. */
+export const listenerLastCheckpointTime = new Gauge({
+  name: "coordinator_listener_last_checkpoint_timestamp_seconds",
+  help: "Unix time of the last successful listener checkpoint in this process",
+  labelNames: ["chain"] as const,
+  registers: [registry]
+});
+
 /** HTTP request duration histogram */
 export const httpRequestDuration = new Histogram({
   name: "coordinator_http_request_duration_seconds",

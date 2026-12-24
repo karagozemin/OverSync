@@ -34,6 +34,7 @@ function buildApp(maxRequestBodyBytes = SMALL_LIMIT) {
     announce: vi.fn(),
     get: vi.fn(),
     history: vi.fn(),
+    historyPage: vi.fn().mockResolvedValue({ rows: [], snapshotId: null }),
     getLatestObservation: vi.fn().mockResolvedValue(null),
     recordSrcLock: vi.fn(),
     recordDstLock: vi.fn()
@@ -351,8 +352,8 @@ describe("GET /api/orders/history (cursor pagination)", () => {
 
   it("returns 200 with default limit (50) when no limit specified", async () => {
     const { app, orders } = buildApp(65_536);
-    (orders.history as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
-      {
+    (orders.historyPage as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      rows: [{
         publicId: "order1",
         direction: "eth_to_xlm",
         status: "announced",
@@ -379,8 +380,9 @@ describe("GET /api/orders/history (cursor pagination)", () => {
         resolverAddress: null,
         createdAt: 1000,
         updatedAt: 1000
-      }
-    ]);
+      }],
+      snapshotId: 1
+    });
 
     const res = await request(app)
       .get("/api/orders/history")
@@ -428,7 +430,10 @@ describe("GET /api/orders/history (cursor pagination)", () => {
       updatedAt: 1000 + i
     }));
 
-    (orders.history as ReturnType<typeof vi.fn>).mockResolvedValueOnce(mockOrders);
+    (orders.historyPage as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      rows: mockOrders,
+      snapshotId: 1
+    });
 
     const res = await request(app)
       .get("/api/orders/history")
@@ -472,7 +477,10 @@ describe("GET /api/orders/history (cursor pagination)", () => {
       updatedAt: 1000 + i
     }));
 
-    (orders.history as ReturnType<typeof vi.fn>).mockResolvedValueOnce(mockOrders);
+    (orders.historyPage as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+      rows: mockOrders,
+      snapshotId: 1
+    });
 
     const res = await request(app)
       .get("/api/orders/history")

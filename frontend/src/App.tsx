@@ -11,6 +11,7 @@ import { useNetworkMode } from './lib/useNetworkMode'
 import { pingBackendWake } from './lib/wakeBackend'
 import { isMainnetEnabled } from './config/networks'
 import EvidenceExportAction from './components/EvidenceExportAction'
+import EvidenceCompareAction from './components/EvidenceCompareAction'
 import NetworkMismatchBanner from './components/NetworkMismatchBanner'
 import MainnetVersionBanner from './components/MainnetVersionBanner'
 import DeploymentSelfCheck from './components/DeploymentSelfCheck'
@@ -18,7 +19,6 @@ import LaunchReadinessSurface from './pages/LaunchReadinessSurface'
 import RefundTimelineSurface from './pages/RefundTimelineSurface'
 import InvestorMode from './pages/InvestorMode'
 import BackendStatusBanner from './components/BackendStatusBanner'
-import SafeExternalLink from './components/SafeExternalLink'
 import { useBackendStatus } from './lib/useBackendStatus'
 import {
   Activity,
@@ -147,13 +147,14 @@ function App() {
   // Single source of truth for testnet/mainnet across URL + MetaMask + Freighter.
   // Replaces the previous local `currentNetwork` state and 2s page-reload hack
   // that allowed URL and wallet to drift apart.
-  const backendStatus = useBackendStatus();
-
   const networkState = useNetworkMode({
     ethAddress: ethAddress || undefined,
     stellarAddress: stellarAddress || undefined,
   });
   const currentNetwork = networkState.mode;
+
+  // Keyed on the active network so the reachability history never mixes networks.
+  const backendStatus = useBackendStatus(networkState.mode);
 
   const toggleNetwork = async () => {
     if (!isMainnetEnabled()) {
@@ -290,10 +291,10 @@ function App() {
 
         <div className="flex items-center gap-2 md:gap-3">
           <nav className="hidden items-center gap-2 md:flex">
-            <SafeExternalLink href="https://www.alchemy.com/faucets/ethereum-sepolia" className="inline-flex items-center gap-2 rounded-full border border-cyan-200/15 bg-white/[0.055] px-3 py-2 text-sm text-slate-200 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-white">
+            <a href="https://www.alchemy.com/faucets/ethereum-sepolia" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-2 rounded-full border border-cyan-200/15 bg-white/[0.055] px-3 py-2 text-sm text-slate-200 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-white">
               Faucet
               <ExternalLink className="h-3.5 w-3.5" />
-            </SafeExternalLink>
+            </a>
             <Link
               to="/launch-readiness"
               className="inline-flex items-center gap-2 rounded-full border border-cyan-200/15 bg-white/[0.055] px-3 py-2 text-sm text-slate-200 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-white"
@@ -526,6 +527,7 @@ function App() {
           </div>
 
           <EvidenceExportAction />
+          <EvidenceCompareAction />
         </section>
 
         <section className="w-full lg:w-[640px] lg:max-w-none lg:justify-self-start">
@@ -589,13 +591,15 @@ function App() {
 
       {/* Footer Bar */}
       <div className="fixed inset-x-0 bottom-0 z-40 flex h-9 w-full items-center justify-end border-t border-cyan-200/15 bg-[#03040a]/86 px-6 backdrop-blur-xl">
-        <SafeExternalLink
+        <a
           href="https://x.com/kaptan_web3"
+          target="_blank"
+          rel="noopener noreferrer"
           className="flex items-center gap-2 text-sm font-semibold text-slate-300 transition-colors hover:text-cyan-200"
         >
           Created by Kaptan
           <span className="text-base">X</span>
-        </SafeExternalLink>
+        </a>
       </div>
 
       {/* Deployment Self-Check - visible in development or when debug mode enabled */}
