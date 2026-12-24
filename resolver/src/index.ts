@@ -5,6 +5,7 @@ import { registerCommand, statusCommand, unregisterCommand } from "./commands/re
 import { readinessCommand } from "./commands/readiness.js";
 import { readinessHistoryCommand } from "./commands/readiness-history.js";
 import { sourceOrderFixtureCommand } from "./commands/source-order-fixture.js";
+import { planFixturesCommand } from "./commands/plan-fixtures.js";
 
 const program = new Command();
 
@@ -112,6 +113,17 @@ program
   .action(async (baseline: string, candidate: string, opts: { json: boolean; failOnRegression: boolean }) => {
     const { compareReadinessCommand } = await import("./commands/readiness-compare.js");
     process.exit(compareReadinessCommand(baseline, candidate, opts));
+  });
+
+program
+  .command("plan-fixtures")
+  .description(
+    "Run deterministic fill-plan fixtures against the local planner adapter. " +
+      "Compares expected public outputs and exits non-zero on any mismatch. Never signs or submits."
+  )
+  .argument("<path>", "Path to a planner fixture JSON file")
+  .action((filePath: string) => {
+    process.exitCode = planFixturesCommand(filePath);
   });
 
 program.parseAsync().catch((err) => {
