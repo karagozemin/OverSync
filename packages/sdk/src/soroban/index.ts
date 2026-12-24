@@ -3,6 +3,7 @@ import {
   BASE_FEE,
   Contract,
   Networks,
+  StrKey,
   TransactionBuilder,
   nativeToScVal,
   scValToNative,
@@ -13,7 +14,7 @@ import {
 import type { SorobanOrderData, SorobanOrderStatus } from "../types/index.js";
 import { assertValidSecretFormat } from "../secrets/index.js";
 import * as Errors from "../errors/index.js";
-const { OverSyncError, OverSyncErrorCode, normalizeError } = Errors;
+const { OverSyncError, OverSyncErrorCode, normalizeError, normalizeProviderReadError } = Errors;
 
 export interface SorobanHTLCClientOptions {
   /** Soroban RPC endpoint, e.g. https://soroban-testnet.stellar.org */
@@ -143,7 +144,9 @@ export class SorobanHTLCClient {
         "get_order",
         nativeToScVal(orderId, { type: "u64" })
       );
-      const sourceAccount = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB422";
+      // The all-zero ed25519 account. The previous literal ended in "B422", which fails the StrKey
+      // checksum, so building this read-only transaction threw before any RPC call was made.
+      const sourceAccount = StrKey.encodeEd25519PublicKey(Buffer.alloc(32));
       const account = { accountId: () => sourceAccount, sequenceNumber: () => "0", incrementSequenceNumber: () => {} } as any;
       const tx = new TransactionBuilder(account, {
         fee: BASE_FEE,
@@ -161,7 +164,7 @@ export class SorobanHTLCClient {
       const native = scValToNative(result.retval);
       return parseSorobanOrder(native);
     } catch (err) {
-      throw normalizeError(err);
+      throw normalizeProviderReadError(err);
     }
   }
 
