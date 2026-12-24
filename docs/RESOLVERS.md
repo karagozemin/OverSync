@@ -120,11 +120,11 @@ Foreground:
 node dist/index.js run
 ```
 
-Docker:
+Docker, from the repo root (the build needs the workspace files):
 
 ```bash
-docker build -t oversync-resolver .
-docker run --rm --env-file ../.env oversync-resolver run
+docker build -f resolver/Dockerfile -t oversync-resolver .
+docker run --rm --env-file .env oversync-resolver run
 ```
 
 Images run without privileges: `resolver/Dockerfile` and `relayer/Dockerfile`
