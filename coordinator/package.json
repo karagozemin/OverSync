@@ -20,6 +20,7 @@
     "clean": "rm -rf dist",
     "replay": "tsx src/replay.ts",
     "checkpoints:compare": "tsx src/checkpoint-compare.ts",
+    "reconcile": "tsx src/reconcile.ts",
     "fixtures:seed": "COORDINATOR_DEMO_FIXTURES=true tsx src/index.ts",
     "fixtures:remove": "tsx src/remove-fixtures.ts"
   },

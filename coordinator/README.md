@@ -283,6 +283,89 @@ and `dst_address, updated_at`) keep the lookup off a full table scan.
 - `staleAfterSeconds` defaults to `300` and can be set with the
   `historyStaleAfterSeconds` route option; `now` can be injected for tests.
 
+## Offline reconciliation (#575)
+
+The `reconcile` CLI compares a saved order export with a listener observation
+export. It is read-only: it reads two local JSON files and never opens the
+database or contacts a live Ethereum or Soroban RPC.
+
+- Both files must be valid JSON, at most **1 MiB** (`1048576` bytes),
+  and contain at most **5000** orders / observations.
+- `network` must match before any reference is compared.
+- References match only within the same chain (`ethereum`, or Stellar —
+  `stellar` and `soroban` are treated as the same chain). A match uses any of
+  `txHash`, `orderId` or `hashlock`.
+- `--mode summary` (default) prints counts only. `--mode detail` also prints
+  `unmatchedObservations`, `missingReferences` and `ambiguousDuplicates` in a
+  deterministic order.
+
+### Reproducible example
+
+```bash
+cd coordinator
+cat > /tmp/orders.json <<'JSON'
+{
+  "version": 1,
+  "network": "testnet",
+  "orders": [{
+    "publicId": "order-1",
+    "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "src": { "chain": "ethereum", "txHash": "0xsrc", "orderId": "1" },
+    "dst": { "chain": "stellar", "txHash": "0xdst", "orderId": "5" }
+  }]
+}
+JSON
+
+cat > /tmp/observations.json <<'JSON'
+{
+  "version": 1,
+  "network": "testnet",
+  "observations": [{
+    "chain": "ethereum",
+    "kind": "lock",
+    "txHash": "0xsrc",
+    "blockNumber": 100,
+    "orderId": "1",
+    "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }]
+}
+JSON
+
+pnpm reconcile --mode detail --orders /tmp/orders.json --observations /tmp/observations.json
+```
+
+Expected output:
+
+```json
+{
+  "network": { "orders": "testnet", "observations": "testnet" },
+  "counts": {
+    "orders": 1,
+    "references": 2,
+    "observations": 1,
+    "matchedReferences": 1,
+    "matchedObservations": 1,
+    "unmatchedObservations": 0,
+    "missingReferences": 1,
+    "ambiguousDuplicates": 0
+  },
+  "status": "differences",
+  "unmatchedObservations": [],
+  "missingReferences": [
+    {
+      "publicId": "order-1",
+      "network": "testnet",
+      "chain": "stellar",
+      "txHash": "0xdst",
+      "orderId": "5",
+      "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "no_observation"
+    }
+  ],
+  "ambiguousDuplicates": []
+}
+```
+
 ## Tests
 
 ```bash
