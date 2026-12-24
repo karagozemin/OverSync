@@ -10,6 +10,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
 import TransactionHistory from './TransactionHistory';
+import type { Transaction } from '../lib/orderRecovery';
 
 const ETH_ADDRESS = '0x1111111111111111111111111111111111111111';
 const STELLAR_ADDRESS = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB422';
@@ -319,5 +320,205 @@ describe('TransactionHistory invalid cursor', () => {
 
     const alert = await screen.findByRole('alert');
     expect(within(alert).getByText(/coordinator is down/i)).toBeInTheDocument();
+  });
+});
+
+describe('Refund window row navigation (#549)', () => {
+  const STORAGE_KEY = 'oversync_transactions_v2';
+  const NOW_SEC = Math.floor(Date.now() / 1000);
+
+  function refundTx(overrides: Partial<Transaction> & { hash?: string } = {}): Transaction {
+    const hash = overrides.hash ?? '0xabcdef0123456789';
+    return {
+      id: 'refund-nav-01',
+      txHash: hash,
+      ethTxHash: hash,
+      stellarTxHash: hash,
+      fromNetwork: 'ETH Sepolia',
+      toNetwork: 'Stellar Testnet',
+      fromToken: 'ETH',
+      toToken: 'XLM',
+      amount: '1',
+      estimatedAmount: '1',
+      status: 'pending',
+      timestamp: Date.now(),
+      direction: 'eth-to-xlm',
+      timelockUnixSeconds: NOW_SEC - 100,
+      ...overrides,
+    } as Transaction;
+  }
+
+  function installEmptyHistoryStub() {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({
+        transactions: [],
+        pagination: { limit: 5, count: 0, hasMore: false, nextCursor: null },
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    return fetchMock;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  test('clicking a refund-window entry focuses and highlights its matching history row', async () => {
+    const tx = refundTx();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([tx]));
+    installEmptyHistoryStub();
+
+    const user = userEvent.setup();
+    render(<TransactionHistory ethAddress={ETH_ADDRESS} stellarAddress={STELLAR_ADDRESS} />);
+
+    await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
+
+    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    await user.click(entry);
+
+    const row = document.getElementById(`refund-row-${tx.id}`);
+    expect(row).toBeInTheDocument();
+    await waitFor(() => expect(document.activeElement).toBe(row));
+    expect(row).toHaveClass('ring-2 ring-cyan-400');
+  });
+  test('keyboard activation (Enter) navigates to the matching row', async () => {
+    const tx = refundTx();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([tx]));
+    installEmptyHistoryStub();
+
+    const user = userEvent.setup();
+    render(<TransactionHistory ethAddress={ETH_ADDRESS} stellarAddress={STELLAR_ADDRESS} />);
+
+    await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
+
+    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const row = document.getElementById(`refund-row-${tx.id}`);
+
+    entry.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(document.activeElement).toBe(row));
+    expect(row).toHaveClass('ring-2 ring-cyan-400');
+  });
+
+  test('keyboard activation (Space) navigates to the matching row', async () => {
+    const tx = refundTx();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([tx]));
+    installEmptyHistoryStub();
+
+    const user = userEvent.setup();
+    render(<TransactionHistory ethAddress={ETH_ADDRESS} stellarAddress={STELLAR_ADDRESS} />);
+
+    await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
+
+    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const row = document.getElementById(`refund-row-${tx.id}`);
+
+    entry.focus();
+    await user.keyboard(' ');
+    await waitFor(() => expect(document.activeElement).toBe(row));
+    expect(row).toHaveClass('ring-2 ring-cyan-400');
+  });
+
+  test('activating an entry when the filter hides the row reveals and focuses it', async () => {
+    const tx = refundTx();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([tx]));
+    installEmptyHistoryStub();
+
+    const user = userEvent.setup();
+    render(<TransactionHistory ethAddress={ETH_ADDRESS} stellarAddress={STELLAR_ADDRESS} />);
+
+    await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
+
+    // A filter that hides pending rows removes the matching row from the DOM.
+    await user.click(screen.getByRole('button', { name: /completed/i }));
+    await waitFor(() => expect(screen.queryByText('1 ETH')).not.toBeInTheDocument());
+    expect(document.getElementById(`refund-row-${tx.id}`)).not.toBeInTheDocument();
+
+    // Activating the refund-window entry still reveals and moves to the row.
+    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    await user.click(entry);
+
+    await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
+    const row = document.getElementById(`refund-row-${tx.id}`);
+    await waitFor(() => expect(document.activeElement).toBe(row));
+    expect(row).toHaveClass('ring-2 ring-cyan-400');
+  });
+
+  test('refund window grouping and refund checks stay intact', async () => {
+    const eligible = refundTx({
+      id: 'refund-eligible-01',
+      hash: '0x1111000000000000000000000000000000000000000000000000000000000001',
+      onChainOrderId: '0xonchain',
+      htlcContractAddress: '0xcontract',
+      amountWei: '1000000000000000000',
+    });
+    const upcoming = refundTx({
+      id: 'refund-upcoming-01',
+      hash: '0x2222000000000000000000000000000000000000000000000000000000000002',
+      timelockUnixSeconds: NOW_SEC + 100000,
+    });
+    const unknown = refundTx({
+      id: 'refund-unknown-01',
+      hash: '0x3333000000000000000000000000000000000000000000000000000000000003',
+      timelockUnixSeconds: null,
+    });
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([eligible, upcoming, unknown]));
+    installEmptyHistoryStub();
+
+    render(<TransactionHistory ethAddress={ETH_ADDRESS} stellarAddress={STELLAR_ADDRESS} />);
+
+    await waitFor(() => expect(document.body.textContent).toContain('Eligible now (1)'));
+
+    // All three refund groups render with their respective transaction.
+    expect(document.body.textContent).toContain('Upcoming (1)');
+    expect(document.body.textContent).toContain('Eligible now (1)');
+    expect(document.body.textContent).toContain('Unknown (1)');
+
+    // Only the refundable pending entry exposes a Refund action; execution stays
+    // behind the existing canRefund / canManualRefundXlm checks.
+    expect(screen.getByRole('button', { name: 'Refund' })).toBeInTheDocument();
+    expect(screen.queryAllByRole('button', { name: 'Refund' })).toHaveLength(1);
+  });
+
+  test('refund row highlight resets cleanly on account change', async () => {
+    const tx = refundTx();
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify([tx]));
+    installEmptyHistoryStub();
+
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <TransactionHistory ethAddress={ETH_ADDRESS} stellarAddress={STELLAR_ADDRESS} />,
+    );
+
+    await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
+
+    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    await user.click(entry);
+    await waitFor(() => {
+      const row = document.getElementById(`refund-row-${tx.id}`);
+      expect(document.activeElement).toBe(row);
+      expect(row).toHaveClass('ring-2 ring-cyan-400');
+    });
+
+    // Switching accounts resets the refund UI state (highlight cleared) without
+    // losing the underlying refund-window entries.
+    rerender(
+      <TransactionHistory
+        ethAddress="0x2222222222222222222222222222222222222222"
+        stellarAddress={STELLAR_ADDRESS}
+      />,
+    );
+
+    await waitFor(() => {
+      const row = document.getElementById(`refund-row-${tx.id}`);
+      expect(row).toBeInTheDocument();
+      expect(row).not.toHaveClass('ring-2 ring-cyan-400');
+    });
   });
 });
