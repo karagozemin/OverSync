@@ -4,6 +4,7 @@ import {
   type ExplorerNetwork,
   type ExplorerLink,
 } from "@oversync/sdk";
+import type { ReceiptAmountSide } from "./receiptAmountComparison";
 
 /**
  * ABI fragments for the two HTLC versions OverSync currently supports.
@@ -92,6 +93,12 @@ export interface HtlcReceiptData {
   fromToken: string;
   toToken: string;
   estimatedAmount: string;
+  /** Optional saved destination estimate scoped to order, asset and network. */
+  savedEstimate?: ReceiptAmountSide | null;
+  /** Optional recorded destination amount scoped to order, asset and network. */
+  recordedAmount?: ReceiptAmountSide | null;
+  /** Optional destination network identifier for strict comparison scoping. */
+  destinationNetwork?: string;
 }
 
 function receiptLink(
@@ -140,6 +147,9 @@ export function buildHtlcReceipt(params: {
   refundNetwork?: 'ethereum' | 'stellar';
   timelockUnixSeconds?: number;
   network?: ExplorerNetwork;
+  savedEstimate?: ReceiptAmountSide | null;
+  recordedAmount?: ReceiptAmountSide | null;
+  destinationNetwork?: string;
 }): HtlcReceiptData {
   const isEthToXlm = params.direction === 'eth-to-xlm';
   const network = params.network ?? 'testnet';
@@ -208,6 +218,11 @@ export function buildHtlcReceipt(params: {
     fromToken: params.fromToken,
     toToken: params.toToken,
     estimatedAmount: params.estimatedAmount,
+    ...(params.savedEstimate !== undefined ? { savedEstimate: params.savedEstimate } : {}),
+    ...(params.recordedAmount !== undefined ? { recordedAmount: params.recordedAmount } : {}),
+    ...(params.destinationNetwork !== undefined
+      ? { destinationNetwork: params.destinationNetwork }
+      : {}),
   };
 }
 
