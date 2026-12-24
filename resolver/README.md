@@ -2,7 +2,7 @@
 
 Reference resolver runner for the OverSync cross-chain bridge.
 
-Docker builds use this directory as their context. `.dockerignore` keeps local
+Docker builds use the repository root as their context (the resolver depends on the `@oversync/sdk` workspace package). `Dockerfile.dockerignore` keeps local
 environment files, Git data, dependencies, coverage, caches, and editor artifacts
 out of that context while retaining the files required by `Dockerfile`.
 
