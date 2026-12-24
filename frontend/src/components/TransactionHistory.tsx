@@ -803,11 +803,13 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                     } : null,
                     recordedAmount: tx.recordedAmount ?? null,
                     status: tx.status,
+                    networkMode: tx.networkMode ?? (isTestnet() ? 'testnet' : 'mainnet'),
                     ethTxHash: tx.ethTxHash,
                     stellarTxHash: tx.stellarTxHash,
                     refundTxHash: tx.refundTxHash,
                     refundNetwork: tx.refundNetwork,
                     timelockUnixSeconds: tx.timelockUnixSeconds,
+                    generatedAt: tx.timestamp,
                   })}
                 />
               )}

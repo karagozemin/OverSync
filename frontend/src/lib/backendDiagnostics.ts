@@ -22,8 +22,8 @@ export type CheckReason =
   | 'http-other'
   | 'unexpected-body';
 
-/** Overall state shown next to the history; `checking` is not an outcome. */
-export type DiagnosticStatus = 'checking' | CheckOutcome;
+/** Overall state shown next to the history; `checking` and `slow` are not outcomes. */
+export type DiagnosticStatus = 'checking' | 'slow' | CheckOutcome;
 
 export interface CheckRecord {
   /** Epoch milliseconds at which the check finished. */
@@ -38,7 +38,7 @@ export interface CheckRecord {
 export const MAX_CHECK_HISTORY = 5;
 
 const OUTCOMES: readonly string[] = ['reachable', 'degraded', 'unavailable'];
-const STATUSES: readonly string[] = ['checking', ...OUTCOMES];
+const STATUSES: readonly string[] = ['checking', 'slow', ...OUTCOMES];
 const REASONS: readonly string[] = [
   'ok',
   'timeout',

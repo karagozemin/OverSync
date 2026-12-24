@@ -15,6 +15,7 @@ import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
+import { wakeBackend } from '../lib/wakeBackend';
 import NetworkMismatchBanner from './NetworkMismatchBanner';
 import OrderRecoveryBanner from './OrderRecoveryBanner';
 import {
@@ -188,9 +189,7 @@ const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
 export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const { status: backendStatus, retry: refreshBackendStatus } = useBackendStatus();
-  const backendReady = backendStatus === 'reachable';
-  const backendLoading = backendStatus === 'checking';
+  const { status: backendStatus, isReady: backendReady, isLoading: backendLoading, refresh: refreshBackendStatus } = useBackendStatus();
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -1285,6 +1284,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
       if (backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
+    if (backendStatus === 'slow') return 'Coordinator is responding slowly';
     return null;
   }, [backendLoading, backendReady, backendStatus]);
 
@@ -1293,7 +1293,9 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     wakeInFlightRef.current = true;
     setIsWakingBackend(true);
     try {
-      // Wake must only re-check health; it must never post an order.
+      // Wake must only re-check health; it must never post an order. A failed
+      // wake request still needs to update the banner via the health probe.
+      await wakeBackend().catch(() => {});
       await refreshBackendStatus();
     } catch (err) {
       console.warn('wakeBackend failed:', err);

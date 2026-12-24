@@ -38,6 +38,10 @@
     "./transfer-history": {
       "import": "./dist/transfer-history/index.js",
       "types": "./dist/transfer-history/index.d.ts"
+    },
+    "./receipts": {
+      "import": "./dist/receipts/index.js",
+      "types": "./dist/receipts/index.d.ts"
     }
   },
   "repository": {

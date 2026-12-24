@@ -71,30 +71,42 @@ const testnetState: NetworkModeState = {
 
 const readyStatus = {
   status: 'reachable' as const,
+  isReady: true,
+  isLoading: false,
   loading: false,
   error: null,
   retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 const notReadyStatus = {
   status: 'degraded' as const,
+  isReady: false,
+  isLoading: false,
   loading: false,
   error: null,
   retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 const loadingStatus = {
   status: 'checking' as const,
+  isReady: false,
+  isLoading: true,
   loading: true,
   error: null,
   retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 const downStatus = {
   status: 'unavailable' as const,
+  isReady: false,
+  isLoading: false,
   loading: false,
   error: 'coordinator unreachable',
   retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 describe('BridgeForm network mismatch guardrails', () => {
@@ -417,7 +429,7 @@ describe('BridgeForm coordinator health gating', () => {
     } as Response);
 
     const refresh = vi.fn();
-    useBackendStatusMock.mockReturnValue({ ...notReadyStatus, retry: refresh });
+    useBackendStatusMock.mockReturnValue({ ...notReadyStatus, refresh });
     renderForm();
 
     const wakeBtn = screen.queryByRole('button', { name: /Wake/i });

@@ -7,6 +7,10 @@ const T0 = new Date('2026-12-21T10:00:00.000Z');
 
 type Net = 'testnet' | 'mainnet';
 
+// Every check counts at once here; the timed model is covered in
+// useBackendStatus.health.test.ts.
+const IMMEDIATE = { thresholds: { failureThreshold: 1, recoveryThreshold: 1, probeCooldownMs: 0 } };
+
 function healthy(): Response {
   return { ok: true, status: 200, json: async () => ({ status: 'ok' }) } as unknown as Response;
 }
@@ -54,7 +58,7 @@ const advance = (ms: number) =>
   });
 
 function mount(initial: Net = 'testnet') {
-  return renderHook(({ network }: { network: Net }) => useBackendStatus(network), {
+  return renderHook(({ network }: { network: Net }) => useBackendStatus(network, IMMEDIATE), {
     initialProps: { network: initial },
   });
 }
