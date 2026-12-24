@@ -17,6 +17,7 @@ const keyset = {
   user: USER,
   network: "testnet" as const
 };
+const snapshotKeyset = { ...keyset, snapshotId: 42 };
 
 const scope = { user: USER, network: "testnet" as const };
 
@@ -48,6 +49,11 @@ describe("encodeHistoryCursor", () => {
       encodeHistoryCursor(keyset)
     );
   });
+
+  it("round-trips the snapshot boundary in the current cursor version", () => {
+    const encoded = encodeHistoryCursor(snapshotKeyset);
+    expect(decodeHistoryCursor(encoded)).toEqual(snapshotKeyset);
+  });
 });
 
 describe("decodeHistoryCursor", () => {
@@ -74,6 +80,16 @@ describe("decodeHistoryCursor", () => {
   it("rejects an unsupported version", () => {
     const encoded = token({ v: CURSOR_VERSION + 1, c: 1, p: PUBLIC_ID, u: USER, n: "testnet" });
     expect(decodeHistoryCursor(encoded)).toBeNull();
+  });
+
+  it("rejects a current-version cursor without a valid snapshot boundary", () => {
+    for (const snapshotId of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(
+        decodeHistoryCursor(
+          token({ v: CURSOR_VERSION, c: 1, p: PUBLIC_ID, u: USER, n: "testnet", s: snapshotId })
+        )
+      ).toBeNull();
+    }
   });
 
   it("rejects a public id that is not 32 lowercase hex chars", () => {
@@ -104,10 +120,10 @@ describe("decodeHistoryCursor", () => {
 
 describe("validateHistoryCursor", () => {
   it("accepts a cursor issued for the same user and network", () => {
-    const result = validateHistoryCursor(encodeHistoryCursor(keyset), scope);
+    const result = validateHistoryCursor(encodeHistoryCursor(snapshotKeyset), scope);
     expect(result.ok).toBe(true);
     if (result.ok) {
-      expect(result.cursor).toEqual(keyset);
+      expect(result.cursor).toEqual(snapshotKeyset);
     }
   });
 
