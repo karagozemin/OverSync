@@ -67,3 +67,17 @@ success -> reachable ready | null
 other page element. The projection itself, including incomplete-reference
 states, is documented in
 [`packages/sdk/README.md`](../packages/sdk/README.md).
+
+## Quote expiry
+
+`BridgeForm` takes its rate from `usePriceRate`, which refreshes every 30
+seconds, on a route change and on demand. `src/lib/quoteFreshness.ts` holds the
+expiry rule: a rate older than `QUOTE_TTL_MS` (60 seconds) is **expired**, for
+example when several refreshes in a row have failed.
+
+- Age is measured from when the browser received the rate, not from the
+  relayer's `fetchedAt`, so a wrong device clock does not expire a new quote.
+- While a quote is expired the last value stays visible, the amount stays
+  editable, and submit is disabled until a refresh succeeds.
+- **Refresh quote** and **Retry quote** only call `/api/prices`. They never call
+  wallet APIs.

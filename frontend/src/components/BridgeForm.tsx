@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { usePriceRate } from '../hooks/usePriceRate';
 import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
 import PriceRatePanel from './PriceRatePanel';
+import { classifyQuoteFreshness } from '../lib/quoteFreshness';
 import { 
   Horizon, 
   Asset, 
@@ -414,6 +415,10 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     fallbackRate: ETH_TO_XLM_RATE,
   });
   const exchangeRate = priceRate.rate;
+  // Age is measured from when this browser received the rate, so a wrong device
+  // clock cannot expire a quote that has just arrived.
+  const quoteExpired =
+    classifyQuoteFreshness(priceRate.lastUpdated?.getTime() ?? null, Date.now()) === 'expired';
   const estimatedAmount = useMemo(
     () => estimateAmount(direction, amount, exchangeRate),
     [direction, amount, exchangeRate]
@@ -520,6 +525,11 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
     if (!backendReady) {
       alert('Coordinator is not ready yet. Please wait for the health check to pass.');
+      return;
+    }
+
+    if (quoteExpired) {
+      alert('Quote expired. Retry the quote before bridging.');
       return;
     }
     
@@ -1444,10 +1454,17 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
               <p className="text-xs uppercase tracking-[0.22em] text-cyan-100/55">Bridge console</p>
             </div>
             <div className="flex items-center gap-2">
-              <button type="button" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Refresh quote">
-                <RefreshCw className="h-4 w-4" />
+              <button
+                type="button"
+                onClick={() => void priceRate.refresh()}
+                disabled={priceRate.isRefreshing}
+                className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50 disabled:cursor-not-allowed disabled:opacity-50"
+                title="Refresh quote"
+                aria-label="Refresh quote"
+              >
+                <RefreshCw className={`h-4 w-4 ${priceRate.isRefreshing ? 'animate-spin' : ''}`} />
               </button>
-              <button type="button" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Bridge settings">
+              <button type="button" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Bridge settings" aria-label="Bridge settings">
                 <Settings2 className="h-4 w-4" />
               </button>
             </div>
@@ -1526,6 +1543,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
             <button
               type="button"
               onClick={handleSwapDirection}
+              aria-label="Swap direction"
+              title="Swap direction"
               className="button-hover-scale rounded-full border border-cyan-200/35 bg-[#081029] p-2.5 text-cyan-50 shadow-[0_14px_38px_rgba(0,0,0,0.4),0_0_24px_rgba(0,226,255,0.12)] transition hover:border-cyan-100/55 hover:bg-[#0d1735]"
             >
               <ArrowDownUp className="h-5 w-5" />
@@ -1573,6 +1592,24 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
             error={priceRate.error}
             onRefresh={() => void priceRate.refresh()}
           />
+          {quoteExpired && (
+            <div
+              role="alert"
+              className="flex flex-col gap-2 rounded-xl border border-amber-400/25 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span>Quote expired. The estimate may be out of date.</span>
+              <button
+                type="button"
+                onClick={() => void priceRate.refresh()}
+                disabled={priceRate.isRefreshing}
+                aria-label="Retry quote"
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-amber-200/40 bg-amber-200/10 px-3 py-1 text-xs font-semibold text-amber-50 transition hover:border-amber-100/60 hover:bg-amber-200/20 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3 w-3 ${priceRate.isRefreshing ? 'animate-spin' : ''}`} />
+                {priceRate.isRefreshing ? 'Retrying...' : 'Retry quote'}
+              </button>
+            </div>
+          )}
           
           {/* Status Message */}
           {statusMessage && (
@@ -1634,7 +1671,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           {/* Submit Button */}
           <button
             type="submit"
-            disabled={isSubmitting || !amount || !walletsConnected || actionsDisabled}
+            disabled={isSubmitting || !amount || !walletsConnected || actionsDisabled || quoteExpired}
             className={`button-hover-scale w-full rounded-full py-3.5 font-semibold transition-all ${
               walletsConnected && !isBlocked
                 ? 'brand-cta'
@@ -1651,7 +1688,9 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
                   ? 'Network Mismatch'
                   : isSubmitting
                     ? statusMessage || 'Processing...'
-                    : 'Bridge'
+                    : quoteExpired
+                      ? 'Quote Expired'
+                      : 'Bridge'
             }
           </button>
         </form>
