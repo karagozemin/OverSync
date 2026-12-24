@@ -58,6 +58,10 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE INDEX IF NOT EXISTS idx_orders_hashlock         ON orders (hashlock);
 CREATE INDEX IF NOT EXISTS idx_orders_src_address      ON orders (src_address);
 CREATE INDEX IF NOT EXISTS idx_orders_dst_address      ON orders (dst_address);
+-- Covering indexes for scope-wide history freshness (MAX(updated_at) per
+-- address) so the lookup does not scan every order for that address.
+CREATE INDEX IF NOT EXISTS idx_orders_src_address_updated ON orders (src_address, updated_at);
+CREATE INDEX IF NOT EXISTS idx_orders_dst_address_updated ON orders (dst_address, updated_at);
 CREATE INDEX IF NOT EXISTS idx_orders_status           ON orders (status);
 CREATE INDEX IF NOT EXISTS idx_orders_src_order_id     ON orders (src_chain, src_order_id);
 CREATE INDEX IF NOT EXISTS idx_orders_dst_order_id     ON orders (dst_chain, dst_order_id);

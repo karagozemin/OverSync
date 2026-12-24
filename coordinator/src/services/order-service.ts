@@ -244,6 +244,8 @@ export interface OrderService {
     captureSnapshot?: boolean,
     direction?: Direction
   ): Promise<OrderHistoryPage>;
+  /** Newest persisted observation (unix seconds) for the address, or null. */
+  getLatestObservation(address: string): Promise<number | null>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
   getDurations(
     publicId: string,
@@ -389,6 +391,10 @@ export class OrderService {
     direction?: Direction
   ): Promise<OrderHistoryPage> {
     return this.repo.findByAddressHistoryPage(address, limit, before, snapshotId, captureSnapshot, direction);
+  }
+
+  getLatestObservation(address: string): Promise<number | null> {
+    return this.repo.getLatestObservation(address);
   }
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {

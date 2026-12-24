@@ -398,7 +398,7 @@ describe("GET /api/orders/history — direction filter", () => {
 
   it("keeps the unfiltered response shape", async () => {
     const page = await history({ address: USER, limit: "2" });
-    expect(Object.keys(page).sort()).toEqual(["pagination", "transactions"]);
+    expect(Object.keys(page).sort()).toEqual(["freshness", "pagination", "transactions"]);
     expect(Object.keys(page.pagination).sort()).toEqual([
       "count",
       "hasMore",

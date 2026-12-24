@@ -35,6 +35,7 @@ function buildApp(maxRequestBodyBytes = SMALL_LIMIT) {
     get: vi.fn(),
     history: vi.fn(),
     historyPage: vi.fn().mockResolvedValue({ rows: [], snapshotId: null }),
+    getLatestObservation: vi.fn().mockResolvedValue(null),
     recordSrcLock: vi.fn(),
     recordDstLock: vi.fn()
   } as unknown as OrderService;
