@@ -358,8 +358,18 @@ export async function assessReadiness(): Promise<ReadinessResult> {
   };
 }
 
-export async function readinessCommand(): Promise<number> {
+export async function readinessCommand(
+  options: { json?: boolean } = {}
+): Promise<number> {
   const result = await assessReadiness();
+  if (options.json) {
+    console.log(JSON.stringify({
+      observedAt: new Date().toISOString(),
+      ...result
+    }));
+    return result.ready ? 0 : 1;
+  }
+
   const STATUS_ICON: Record<ReadinessStatus, string> = {
     ok: "[OK]",
     warn: "[WARN]",
