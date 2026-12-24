@@ -1,4 +1,7 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { usePriceRate } from '../hooks/usePriceRate';
+import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
+import PriceRatePanel from './PriceRatePanel';
 import { 
   Horizon, 
   Asset, 
@@ -10,7 +13,7 @@ import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
-import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
+import { AlertTriangle, ArrowDownUp, CheckCircle2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import NetworkMismatchBanner from './NetworkMismatchBanner';
 import OrderRecoveryBanner from './OrderRecoveryBanner';
@@ -178,6 +181,9 @@ const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
   : import.meta.env.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
+
+// One fetcher for the module, so every render hands the hook the same function.
+const priceFetcher = createPriceFetcher(API_BASE_URL);
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
 export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
@@ -234,7 +240,6 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   }, []);
 
   const [amount, setAmount] = useState('');
-  const [estimatedAmount, setEstimatedAmount] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [orderCreated, setOrderCreated] = useState(false);
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -402,12 +407,18 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   // XLM/ETH rate, which diverged from what the relayer actually settled at
   // swap time. That is the bug behind "I expected 0.07 ETH but only got
   // 0.024 ETH" reports.
-  const [exchangeRate, setExchangeRate] = useState<number>(ETH_TO_XLM_RATE);
-  const [xlmUsdPrice, setXlmUsdPrice] = useState<number | null>(null);
-  const [ethUsdPrice, setEthUsdPrice] = useState<number | null>(null);
-  const [priceSource, setPriceSource] = useState<'coingecko' | 'cache' | 'fallback' | null>(null);
-  const [isLoadingRate, setIsLoadingRate] = useState(false);
-  const [rateLastUpdated, setRateLastUpdated] = useState<Date | null>(null);
+  // The rate is owned by `usePriceRate`: it refreshes on a freshness window, on source change and on
+  // demand, never because the amount changed. Edits recompute the estimate locally below.
+  const priceRate = usePriceRate({
+    source: direction,
+    fetchPrices: priceFetcher,
+    fallbackRate: ETH_TO_XLM_RATE,
+  });
+  const exchangeRate = priceRate.rate;
+  const estimatedAmount = useMemo(
+    () => estimateAmount(direction, amount, exchangeRate),
+    [direction, amount, exchangeRate]
+  );
   
   // From ve To tokenları
   const fromToken = direction === 'eth_to_xlm' ? ETH_TOKEN : XLM_TOKEN;
@@ -483,85 +494,11 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     };
   }, [direction, ethAddress, stellarAddress, networkInfo.stellar.horizonUrl]);
   
-  // Fetch live prices from the relayer whenever the user is about to need a
-  // quote. The relayer caches CoinGecko responses for 60s, so a flurry of
-  // keystrokes ends up as at most one network round-trip per minute. We use a
-  // ref-less cancelled flag to discard responses for stale renders.
-  useEffect(() => {
-    if (!amount || isNaN(parseFloat(amount))) {
-      setEstimatedAmount('');
-      return;
-    }
-
-    let cancelled = false;
-
-    const computeWith = (rate: number) => {
-      const inputAmount = parseFloat(amount);
-      if (direction === 'eth_to_xlm') {
-        const xlmAmount = inputAmount * rate;
-        setEstimatedAmount(xlmAmount.toFixed(2));
-      } else {
-        const ethAmount = inputAmount / rate;
-        setEstimatedAmount(ethAmount.toFixed(6));
-      }
-    };
-
-    const updateRateAndCalculate = async () => {
-      setIsLoadingRate(true);
-
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/prices`);
-        if (!res.ok) throw new Error(`prices endpoint returned ${res.status}`);
-        const body = await res.json();
-
-        const xlmPerEth = Number(body?.xlmPerEth);
-        const ethUsd = Number(body?.ethUsd);
-        const xlmUsd = Number(body?.xlmUsd);
-
-        if (
-          !Number.isFinite(xlmPerEth) || xlmPerEth <= 0 ||
-          !Number.isFinite(ethUsd) || ethUsd <= 0 ||
-          !Number.isFinite(xlmUsd) || xlmUsd <= 0
-        ) {
-          throw new Error('prices endpoint returned malformed data');
-        }
-
-        if (cancelled) return;
-
-        setExchangeRate(xlmPerEth);
-        setEthUsdPrice(ethUsd);
-        setXlmUsdPrice(xlmUsd);
-        setPriceSource(body?.source ?? 'coingecko');
-        setRateLastUpdated(new Date(body?.fetchedAt ?? Date.now()));
-        computeWith(xlmPerEth);
-      } catch (err) {
-        if (cancelled) return;
-        // Backend unreachable — fall back to the hardcoded rate but make it
-        // obvious in the UI so the user does not get a misleading estimate.
-        console.warn('Falling back to hardcoded rate (relayer /api/prices unavailable):', err);
-        setExchangeRate(ETH_TO_XLM_RATE);
-        setEthUsdPrice(null);
-        setXlmUsdPrice(null);
-        setPriceSource('fallback');
-        setRateLastUpdated(new Date());
-        computeWith(ETH_TO_XLM_RATE);
-      } finally {
-        if (!cancelled) setIsLoadingRate(false);
-      }
-    };
-
-    updateRateAndCalculate();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [amount, direction]);
   
   // Yön değiştirme
   const handleSwapDirection = () => {
     setDirection(prev => prev === 'eth_to_xlm' ? 'xlm_to_eth' : 'eth_to_xlm');
     setAmount('');
-    setEstimatedAmount('');
   };
 
   // Form gönderimi - RELAYER API ÜZERİNDEN
@@ -1327,7 +1264,6 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   const handleReset = () => {
     if (isOrderNetworkMismatch || isStale) return;
     setAmount('');
-    setEstimatedAmount('');
     setOrderCreated(false);
     setOrderId(null);
     setOrder(null);
@@ -1624,60 +1560,17 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           </div>
 
           {/* Exchange Rate Info */}
-          <div className="surface-panel rounded-2xl p-2.5">
-              <div className="mb-1.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
-                  <span>Exchange rate</span>
-                  {priceSource && priceSource !== 'fallback' && (
-                    <span
-                      className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-emerald-300"
-                      title={priceSource === 'cache' ? 'Served from 60s server-side cache' : 'Fresh from CoinGecko'}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      live
-                    </span>
-                  )}
-                  {priceSource === 'fallback' && (
-                    <span
-                      className="text-[10px] uppercase tracking-wide text-indigo-200"
-                      title="The relayer price feed is unreachable; this is a hardcoded estimate."
-                    >
-                      fallback
-                    </span>
-                  )}
-                </div>
-                {isLoadingRate ? (
-                  <div className="flex items-center gap-1 text-xs text-cyan-200">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Updating...
-                  </div>
-                ) : (
-                  <div className="text-xs text-slate-400">
-                    {rateLastUpdated && `Updated ${rateLastUpdated.toLocaleTimeString()}`}
-                  </div>
-                )}
-              </div>
-              <div className="text-xs text-white">
-                1 ETH = {exchangeRate.toLocaleString(undefined, { maximumFractionDigits: 2 })} XLM
-                <span className="ml-1.5 text-slate-500">
-                  · 1 XLM = {(1 / exchangeRate).toLocaleString(undefined, { maximumFractionDigits: 8 })} ETH
-                </span>
-              </div>
-              {ethUsdPrice !== null && xlmUsdPrice !== null && (
-                <div className="mt-1 text-[11px] text-slate-400">
-                  ETH ${ethUsdPrice.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                  <span className="mx-1.5 text-slate-600">·</span>
-                  XLM ${xlmUsdPrice.toLocaleString(undefined, { maximumFractionDigits: 4 })}
-                  <span className="mx-1.5 text-slate-600">·</span>
-                  via relayer (CoinGecko, 15s SWR)
-                </div>
-              )}
-              {priceSource === 'fallback' && (
-                <div className="mt-1 text-[11px] text-indigo-200/80">
-                  Live price feed unreachable. Final swap amount will use the relayer's price at execution time and may differ.
-                </div>
-              )}
-          </div>
+          <PriceRatePanel
+            rate={priceRate.rate}
+            ethUsd={priceRate.ethUsd}
+            xlmUsd={priceRate.xlmUsd}
+            priceSource={priceRate.priceSource}
+            freshness={priceRate.freshness}
+            lastUpdated={priceRate.lastUpdated}
+            isRefreshing={priceRate.isRefreshing}
+            error={priceRate.error}
+            onRefresh={() => void priceRate.refresh()}
+          />
           
           {/* Status Message */}
           {statusMessage && (
