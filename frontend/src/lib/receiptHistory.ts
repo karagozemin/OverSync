@@ -79,6 +79,11 @@ function displayAmount(value: unknown, decimals: number): string | undefined {
     : undefined;
 }
 
+/** Drop the padding of a fixed-precision amount: `1.000` reads `1`, `0.250` reads `0.25`. */
+function trimAmount(value: string | undefined): string | undefined {
+  return value?.includes('.') ? value.replace(/\.?0+$/, '') : value;
+}
+
 // Only the local history row can supply the original estimate. A coordinator
 // destination amount is a recorded order value, not evidence of payment.
 export function historyTransaction(raw: unknown, network: Network, local?: Transaction): Transaction {
@@ -113,7 +118,7 @@ export function historyTransaction(raw: unknown, network: Network, local?: Trans
     networkMode: network,
     fromToken: toStellar ? 'ETH' : 'XLM',
     fromNetwork: toStellar ? eth : stellar,
-    amount: displayAmount(order.src?.amount, toStellar ? ETHEREUM_DECIMALS : STELLAR_DECIMALS) ?? '—',
+    amount: trimAmount(displayAmount(order.src?.amount, toStellar ? ETHEREUM_DECIMALS : STELLAR_DECIMALS)) ?? '—',
     estimatedAmount: saved?.estimatedAmount ?? '',
     recordedAmount: scopeMatches && destination !== undefined ? {
       orderId: onChainOrderId || order.id, amount: destination, asset: toToken, network: toNetwork,

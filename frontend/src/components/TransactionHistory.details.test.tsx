@@ -124,7 +124,8 @@ describe('TransactionHistory transition details and session selection', () => {
 
     expect(await screen.findByText('Current coordinator status:')).toBeInTheDocument();
     expect(screen.getByText('src_locked', { selector: 'span' })).toBeInTheDocument();
-    const eventList = screen.getByRole('list');
+    // The timeline renders bulleted lists of possible outcomes next to the ordered events.
+    const eventList = screen.getAllByRole('list').find((list) => list.tagName === 'OL')!;
     const eventText = Array.from(eventList.querySelectorAll('p'), (paragraph) => paragraph.textContent ?? '');
     expect(eventText.some((text) => text.includes('Applied transition: initial → announced'))).toBe(true);
     expect(eventText.some((text) => text.includes('Refused attempt: src_locked → completed'))).toBe(true);
