@@ -5,23 +5,40 @@ import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
 import HtlcReceiptCard from './HtlcReceiptCard';
-import SafeExternalLink from './SafeExternalLink';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
 import {
   buildHistoryQuery,
+  filterTransactionsByDateRange,
   historyErrorFromResponse,
-  mergeHistoryPage,
+  isWithinDateRange,
+  localDateRangeToUnix,
   readHistoryPage,
 } from '../lib/orderHistoryCursor';
 import type { Address } from 'viem';
 import HtlcTimeline from './HtlcTimeline';
+import PinToggle from './PinToggle';
+import PinnedTransfers from './PinnedTransfers';
+import { useTransferBookmarks } from '../hooks/useTransferBookmarks';
+import { resolveBookmarks } from '../lib/transferBookmarks';
+import HistorySummaryPanel from './HistorySummaryPanel';
+import {
+  acceptHistoryPage,
+  historyScopeKey,
+  resetHistory,
+  type LoadedHistory,
+} from '../lib/historySummary';
 import {
   isRealHash,
   isRealTransaction,
   mapCoordinatorOrderToTransaction,
-  type Transaction,
+  mergeTransactions,
 } from '../lib/orderRecovery';
+import {
+  historyTransaction,
+  type Transaction,
+} from '../lib/receiptHistory';
+import { readOrderTransitionHistory, type OrderTransitionHistory } from '../lib/orderTransitionHistory';
 
 interface TransactionHistoryProps {
   ethAddress?: string;
@@ -30,6 +47,7 @@ interface TransactionHistoryProps {
 
 const STORAGE_KEY = 'oversync_transactions_v2';
 const HISTORY_PAGE_SIZE = 5;
+const SELECTION_STORAGE_KEY = 'oversync_selected_transfer_v1';
 const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
@@ -38,6 +56,77 @@ const API_BASE_URL = import.meta.env.PROD
 const isTestnetTx = (tx: Transaction): boolean => {
   return tx.networkMode === 'testnet' || (tx.networkMode === undefined && isTestnet());
 };
+
+/** Map a coordinator order to a history row without losing locally saved fields. */
+function toHistoryRow(
+  order: unknown,
+  network: 'testnet' | 'mainnet',
+  saved?: Transaction
+): Transaction & { coordinatorOrderId: string } {
+  return {
+    // Refund metadata the coordinator knows comes first; exact amounts and
+    // the fields saved locally for the same order take precedence.
+    ...Object.fromEntries(
+      Object.entries(mapCoordinatorOrderToTransaction(order)).filter(([, value]) => value != null)
+    ),
+    ...historyTransaction(order, network, saved),
+    coordinatorOrderId: (order as { id: string }).id,
+  };
+}
+
+interface SavedTransferSelection {
+  orderId: string;
+  ethAddress: string | null;
+  stellarAddress: string | null;
+  network: 'testnet' | 'mainnet';
+}
+
+type TransitionRequestState =
+  | { orderId: string; phase: 'loading' }
+  | { orderId: string; phase: 'error'; message: string }
+  | { orderId: string; phase: 'loaded'; history: OrderTransitionHistory };
+
+function readSavedTransferSelection(): SavedTransferSelection | null {
+  try {
+    const raw = sessionStorage.getItem(SELECTION_STORAGE_KEY);
+    if (!raw) return null;
+    const value = JSON.parse(raw) as Partial<SavedTransferSelection>;
+    if (
+      typeof value.orderId !== 'string' ||
+      typeof value.network !== 'string' ||
+      (value.ethAddress !== null && typeof value.ethAddress !== 'string') ||
+      (value.stellarAddress !== null && typeof value.stellarAddress !== 'string')
+    ) {
+      return null;
+    }
+    return value as SavedTransferSelection;
+  } catch {
+    return null;
+  }
+}
+
+function orderMatchesWallet(
+  order: unknown,
+  ethAddress?: string,
+  stellarAddress?: string
+): boolean {
+  if (order === null || typeof order !== 'object') return false;
+  const value = order as {
+    src?: { chain?: unknown; address?: unknown };
+    dst?: { chain?: unknown; address?: unknown };
+  };
+  const matches = (chain: unknown, address: unknown): boolean => {
+    if (typeof address !== 'string') return false;
+    if (chain === 'ethereum' && ethAddress) {
+      return address.toLowerCase() === ethAddress.toLowerCase();
+    }
+    if (chain === 'stellar' && stellarAddress) {
+      return address.toLowerCase() === stellarAddress.toLowerCase();
+    }
+    return false;
+  };
+  return matches(value.src?.chain, value.src?.address) || matches(value.dst?.chain, value.dst?.address);
+}
 
 export default function TransactionHistory({ ethAddress, stellarAddress }: TransactionHistoryProps) {
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -50,15 +139,56 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // Opaque token for the next page, issued by the coordinator. Never built here.
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  // Inclusive local calendar dates (YYYY-MM-DD). Empty means "no bound".
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  // Incremented for every request and every filter change. A response whose
+  // sequence is stale is dropped, so a slow page from an old filter can never
+  // overwrite the list for the current one.
+  const requestSeqRef = useRef(0);
+  const [activeSelection, setActiveSelection] = useState<{ orderId: string; scope: string } | null>(null);
+  const [transitionRequest, setTransitionRequest] = useState<TransitionRequestState | null>(null);
+  const [transitionRetry, setTransitionRetry] = useState(0);
+  const [recoveryState, setRecoveryState] = useState<
+    { orderId: string; phase: 'loading' } | { orderId: string; phase: 'error'; message: string } | null
+  >(null);
+  const [recoveryRetry, setRecoveryRetry] = useState(0);
   // Mirrors `transactions` so a page can be folded into the list that is
   // actually on screen. Paging must accumulate, and reading `transactions`
   // from the fetch callback's closure would fold into a stale list.
   const transactionsRef = useRef<Transaction[]>([]);
+  const lastConnectedScopeRef = useRef<string | null>(null);
+  const networkMode: 'testnet' | 'mainnet' = isTestnet() ? 'testnet' : 'mainnet';
+  const selectionScope = JSON.stringify({
+    ethAddress: ethAddress?.toLowerCase() ?? null,
+    stellarAddress: stellarAddress?.toLowerCase() ?? null,
+    network: networkMode,
+  });
+  const selectedDetailsId = activeSelection?.scope === selectionScope ? activeSelection.orderId : null;
+
+  // The summary covers only orders loaded from the coordinator for the current
+  // wallet and network. A change of either empties it, and a page that resolves
+  // for an earlier scope is dropped by `acceptHistoryPage`.
+  const scopeKey = historyScopeKey({
+    ethAddress,
+    stellarAddress,
+    network: isTestnet() ? 'testnet' : 'mainnet',
+  });
+  const [loaded, setLoaded] = useState<LoadedHistory>(() => resetHistory(scopeKey));
 
   const commitTransactions = useCallback((next: Transaction[]) => {
     transactionsRef.current = next;
     setTransactions(next);
   }, []);
+
+  // Pins are public order ids scoped to this account and network. They resolve against every loaded
+  // row, so the list filter and paging never hide a pinned transfer.
+  const bookmarks = useTransferBookmarks({
+    network: isTestnet() ? 'testnet' : 'mainnet',
+    ethAddress,
+    stellarAddress,
+  });
+  const pinnedRows = resolveBookmarks(bookmarks.ids, transactions);
 
   const isTxExpanded = (tx: Transaction): boolean => {
     if (expandedTxIds.has(tx.id + '_hidden')) {
@@ -110,50 +240,74 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
    * read from state so the value used is always the one this request is for.
    */
   const fetchHistoryPage = useCallback(async (cursor: string | null, seedFromCache: boolean) => {
+    const requestScope = scopeKey;
+    const parsed = localDateRangeToUnix({ fromDate, toDate });
+    const range = parsed.error ? null : parsed.range;
     if (!ethAddress && !stellarAddress) {
-      commitTransactions(loadFromStorage());
+      commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
       setNextCursor(null);
       setHistoryError(null);
       return;
     }
+    if (parsed.error) return;
 
+    const seq = ++requestSeqRef.current;
     setIsLoading(true);
     try {
+      const network = isTestnet() ? 'testnet' : 'mainnet';
       const query = buildHistoryQuery({
         ethAddress,
         stellarAddress,
-        network: isTestnet() ? 'testnet' : 'mainnet',
+        network,
         limit: HISTORY_PAGE_SIZE,
         cursor,
+        from: range?.from ?? null,
+        to: range?.to ?? null,
       });
       const res = await fetch(`${API_BASE_URL}/api/orders/history?${query}`);
 
       const body = await res.json().catch(() => null);
+      if (seq !== requestSeqRef.current) return;
       if (!res.ok) throw historyErrorFromResponse(res.status, body);
 
       const page = readHistoryPage(body);
-      const remote: Transaction[] = page.orders
-        .map(mapCoordinatorOrderToTransaction)
-        .filter(isRealTransaction);
-
-      // Keyed by order id, so a row that shifted between pages shows up once.
-      // Earlier pages stay on the list: a page is added, never swapped in.
       const local = loadFromStorage();
+      const saved = new Map(local.map(tx => [tx.id, tx]));
+      const remote: Transaction[] = page.orders
+        .map((order) => toHistoryRow(order, network, saved.get((order as { id: string }).id)))
+        .filter(isRealTransaction);
+      if (seq !== requestSeqRef.current) return;
+
+      // Merge repeated orders and reconcile local entries by their on-chain identifiers.
+      // Earlier pages stay on the list: a page is added, never swapped in.
+      const localInRange = filterTransactionsByDateRange(local, range);
       const base = seedFromCache
-        ? mergeHistoryPage<Transaction>(transactionsRef.current, local)
+        ? mergeTransactions(transactionsRef.current, localInRange)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote).sort(
-        (a, b) => b.timestamp - a.timestamp
+      const merged = mergeTransactions(base, remote).filter((tx) =>
+        isWithinDateRange(tx.timestamp, range)
       );
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+        // Persist the full cache, not the filtered view: entries outside the
+        // selected range must survive a filtered fetch.
+        const persisted = mergeTransactions(local, remote);
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
       } catch (err) {
         console.warn('Could not persist transactions:', err);
       }
       commitTransactions(merged);
+      setLoaded((prev) =>
+        acceptHistoryPage(prev, {
+          scope: requestScope,
+          orders: remote,
+          hasMore: page.nextCursor !== null,
+          replace: cursor === null,
+        })
+      );
       setNextCursor(page.nextCursor);
       setHistoryError(null);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       // A rejected cursor is a hard stop, not a fallback: rendering the local
       // cache as if it were the next page would silently show a short list.
       const message =
@@ -163,14 +317,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       // A failed *later* page must leave the loaded pages untouched, so the
       // user can tell the difference between "no more orders" and "we lost the
       // cursor". Only a failed first page falls back to the local cache.
-      if (cursor === null) commitTransactions(loadFromStorage());
+      if (cursor === null) commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
     } finally {
-      setIsLoading(false);
+      if (seq === requestSeqRef.current) setIsLoading(false);
     }
-  }, [ethAddress, stellarAddress, loadFromStorage, commitTransactions]);
+  }, [ethAddress, stellarAddress, scopeKey, fromDate, toDate, loadFromStorage, commitTransactions]);
 
   const refreshFromCoordinator = useCallback(
-    () => fetchHistoryPage(null, true),
+    () => fetchHistoryPage(null, false),
     [fetchHistoryPage]
   );
 
@@ -179,10 +333,208 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     await fetchHistoryPage(nextCursor, false);
   }, [fetchHistoryPage, nextCursor]);
 
+  const parsedRange = localDateRangeToUnix({ fromDate, toDate });
+
   useEffect(() => {
-    commitTransactions(loadFromStorage());
+    setLoaded((prev) => (prev.scope === scopeKey ? prev : resetHistory(scopeKey)));
+  }, [scopeKey]);
+
+  useEffect(() => {
+    // Discard any in-flight response from the previous filter, then reset the
+    // pager: a cursor is bound to the date range that minted it.
+    requestSeqRef.current += 1;
+    const parsed = localDateRangeToUnix({ fromDate, toDate });
+    const range = parsed.error ? null : parsed.range;
+    setNextCursor(null);
+    setHistoryError(null);
+    commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
+    if (parsed.error) {
+      setIsLoading(false);
+      return;
+    }
     void fetchHistoryPage(null, true);
-  }, [loadFromStorage, fetchHistoryPage, commitTransactions]);
+  }, [fromDate, toDate, loadFromStorage, fetchHistoryPage, commitTransactions]);
+
+  const clearDates = () => {
+    setFromDate('');
+    setToDate('');
+  };
+
+  useEffect(() => {
+    let active = true;
+    const controller = new AbortController();
+
+    if (!ethAddress && !stellarAddress) {
+      if (lastConnectedScopeRef.current !== null) {
+        try {
+          sessionStorage.removeItem(SELECTION_STORAGE_KEY);
+        } catch {
+          // Storage can be disabled; the current page remains usable.
+        }
+      }
+      lastConnectedScopeRef.current = null;
+      setActiveSelection(null);
+      setRecoveryState(null);
+      return () => controller.abort();
+    }
+
+    lastConnectedScopeRef.current = selectionScope;
+    const saved = readSavedTransferSelection();
+    if (!saved) {
+      setActiveSelection(null);
+      setRecoveryState(null);
+      return () => controller.abort();
+    }
+
+    const sameScope =
+      (saved.ethAddress?.toLowerCase() ?? null) === (ethAddress?.toLowerCase() ?? null) &&
+      (saved.stellarAddress?.toLowerCase() ?? null) === (stellarAddress?.toLowerCase() ?? null) &&
+      saved.network === networkMode;
+    if (!sameScope) {
+      try {
+        sessionStorage.removeItem(SELECTION_STORAGE_KEY);
+      } catch {
+        // Ignore unavailable browser storage.
+      }
+      setActiveSelection(null);
+      setRecoveryState(null);
+      return () => controller.abort();
+    }
+
+    setRecoveryState({ orderId: saved.orderId, phase: 'loading' });
+    const query = new URLSearchParams({ network: networkMode });
+    void fetch(
+      `${API_BASE_URL}/api/orders/${encodeURIComponent(saved.orderId)}?${query.toString()}`,
+      { signal: controller.signal }
+    )
+      .then(async (response) => {
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          const message =
+            typeof body?.message === 'string'
+              ? body.message
+              : response.status === 404
+                ? 'The saved transfer is no longer available.'
+                : `Coordinator returned ${response.status}`;
+          throw new Error(message);
+        }
+        if (!orderMatchesWallet(body, ethAddress, stellarAddress)) {
+          throw new Error('The saved transfer is not available for this wallet or network.');
+        }
+        return body;
+      })
+      .then((order) => {
+        if (!active) return;
+        // Refund details saved in this browser stay on the row, exactly as they
+        // do for a row that arrives with a history page.
+        const local = loadFromStorage().find((tx) => tx.id === saved.orderId);
+        const transaction = toHistoryRow(order, networkMode, local);
+        commitTransactions(mergeTransactions(transactionsRef.current, [transaction]));
+        setActiveSelection({ orderId: saved.orderId, scope: selectionScope });
+        setRecoveryState(null);
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        setRecoveryState({
+          orderId: saved.orderId,
+          phase: 'error',
+          message: error instanceof Error ? error.message : 'Could not restore the saved transfer.',
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    ethAddress,
+    stellarAddress,
+    networkMode,
+    selectionScope,
+    recoveryRetry,
+    loadFromStorage,
+    commitTransactions,
+  ]);
+
+  useEffect(() => {
+    if (!selectedDetailsId) {
+      setTransitionRequest(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    let active = true;
+    setTransitionRequest({ orderId: selectedDetailsId, phase: 'loading' });
+    const query = new URLSearchParams({ network: networkMode });
+
+    void fetch(
+      `${API_BASE_URL}/api/orders/${encodeURIComponent(selectedDetailsId)}/transitions?${query.toString()}`,
+      { signal: controller.signal }
+    )
+      .then(async (response) => {
+        const body = await response.json().catch(() => null);
+        if (!response.ok) {
+          throw new Error(
+            typeof body?.message === 'string'
+              ? body.message
+              : `Coordinator returned ${response.status}`
+          );
+        }
+        return readOrderTransitionHistory(body);
+      })
+      .then((history) => {
+        if (active) setTransitionRequest({ orderId: selectedDetailsId, phase: 'loaded', history });
+      })
+      .catch((error: unknown) => {
+        if (!active || controller.signal.aborted) return;
+        setTransitionRequest({
+          orderId: selectedDetailsId,
+          phase: 'error',
+          message: error instanceof Error ? error.message : 'Could not load transition history.',
+        });
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [
+    selectedDetailsId,
+    networkMode,
+    selectionScope,
+    transitionRetry,
+  ]);
+
+  const dismissSelection = () => {
+    try {
+      sessionStorage.removeItem(SELECTION_STORAGE_KEY);
+    } catch {
+      // Storage can be disabled; dismissing still clears the in-memory selection.
+    }
+    setActiveSelection(null);
+    setRecoveryState(null);
+    setTransitionRequest(null);
+  };
+
+  const toggleOrderDetails = (orderId: string) => {
+    if (selectedDetailsId === orderId) {
+      dismissSelection();
+      return;
+    }
+    const selection: SavedTransferSelection = {
+      orderId,
+      ethAddress: ethAddress?.toLowerCase() ?? null,
+      stellarAddress: stellarAddress?.toLowerCase() ?? null,
+      network: networkMode,
+    };
+    try {
+      sessionStorage.setItem(SELECTION_STORAGE_KEY, JSON.stringify(selection));
+    } catch {
+      // The details can still be opened for this page when storage is disabled.
+    }
+    setRecoveryState(null);
+    setActiveSelection({ orderId, scope: selectionScope });
+  };
 
   const getStatusColor = (status: Transaction['status']) => {
     switch (status) {
@@ -392,6 +744,53 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         </button>
       </div>
 
+      <div className="mb-4 flex shrink-0 flex-wrap items-end gap-3">
+        <div className="flex flex-col gap-1">
+          <label htmlFor="history-from-date" className="text-xs font-medium text-slate-400">
+            From date
+          </label>
+          <input
+            id="history-from-date"
+            type="date"
+            value={fromDate}
+            max={toDate || undefined}
+            onChange={(e) => setFromDate(e.target.value)}
+            className="rounded-lg border border-white/10 bg-white/[0.045] px-3 py-2 text-sm text-slate-200 [color-scheme:dark]"
+          />
+        </div>
+        <div className="flex flex-col gap-1">
+          <label htmlFor="history-to-date" className="text-xs font-medium text-slate-400">
+            To date
+          </label>
+          <input
+            id="history-to-date"
+            type="date"
+            value={toDate}
+            min={fromDate || undefined}
+            onChange={(e) => setToDate(e.target.value)}
+            className="rounded-lg border border-white/10 bg-white/[0.045] px-3 py-2 text-sm text-slate-200 [color-scheme:dark]"
+          />
+        </div>
+        {(fromDate || toDate) && (
+          <button
+            type="button"
+            onClick={clearDates}
+            className="rounded-full border border-white/10 bg-white/[0.045] px-4 py-2 text-sm font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
+          >
+            Clear dates
+          </button>
+        )}
+      </div>
+
+      {parsedRange.error && (
+        <div
+          role="alert"
+          className="mb-4 shrink-0 rounded-2xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-sm text-amber-100"
+        >
+          {parsedRange.error}
+        </div>
+      )}
+
       {historyError && (
         <div
           role="alert"
@@ -399,6 +798,39 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         >
           <p className="font-semibold">Could not load transaction history</p>
           <p className="mt-1 text-red-100/80">{historyError}</p>
+        </div>
+      )}
+
+      <HistorySummaryPanel orders={loaded.orders} hasMore={loaded.hasMore} />
+
+      {recoveryState && (
+        <div
+          role={recoveryState.phase === 'error' ? 'alert' : 'status'}
+          className="mb-4 shrink-0 rounded-2xl border border-cyan-200/20 bg-cyan-500/10 px-4 py-3 text-sm text-cyan-50"
+        >
+          {recoveryState.phase === 'loading' ? (
+            <p>Restoring selected transfer…</p>
+          ) : (
+            <>
+              <p>{recoveryState.message}</p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setRecoveryRetry((retry) => retry + 1)}
+                  className="rounded-full border border-white/15 px-3 py-1 text-xs font-semibold hover:bg-white/10"
+                >
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  onClick={dismissSelection}
+                  className="rounded-full border border-white/15 px-3 py-1 text-xs font-semibold hover:bg-white/10"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -423,16 +855,35 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         ))}
       </div>
 
+      <PinnedTransfers
+        pinned={pinnedRows}
+        onUnpin={bookmarks.unpin}
+        persistent={bookmarks.persistent}
+        notice={bookmarks.notice}
+        formatAge={formatTime}
+      />
+
       <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1">
         {filteredTransactions.length === 0 ? (
           <div className="rounded-2xl border border-white/10 bg-white/[0.035] py-12 text-center">
             <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-white/10 bg-white/[0.045]">
               <Clock className="h-8 w-8 text-slate-400" />
             </div>
-            <p className="text-lg text-slate-300">No transactions yet</p>
-            <p className="mt-1 text-sm text-slate-500">
-              Your real cross-chain swaps will appear here after the first transaction
-            </p>
+            {parsedRange.active && !parsedRange.error ? (
+              <>
+                <p className="text-lg text-slate-300">No transactions in this date range</p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Try a wider range or clear the date filter to see all swaps
+                </p>
+              </>
+            ) : (
+              <>
+                <p className="text-lg text-slate-300">No transactions yet</p>
+                <p className="mt-1 text-sm text-slate-500">
+                  Your real cross-chain swaps will appear here after the first transaction
+                </p>
+              </>
+            )}
           </div>
         ) : (
           filteredTransactions.map((tx) => (
@@ -454,15 +905,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                 <div className="flex flex-wrap items-center gap-1.5">
                   {tx.ethTxHash && isRealHash(tx.ethTxHash) && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getEtherscanUrl(tx.ethTxHash)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Etherscan"
                       >
                         <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
                         <span>Etherscan</span>
                         <ExternalLink className="h-3 w-3 opacity-70" />
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.ethTxHash}
                         hideDisplay
@@ -472,15 +925,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.stellarTxHash && isRealHash(tx.stellarTxHash) && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getStellarExplorerUrl(tx.stellarTxHash)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Stellar Expert"
                       >
                         <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
                         <span>Stellar Expert</span>
                         <ExternalLink className="h-3.5 w-3.5 opacity-70" />
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.stellarTxHash}
                         hideDisplay
@@ -506,7 +961,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
                   <div className="rounded-xl border border-white/10 bg-black/10 p-3 text-center">
                     <div className="text-white font-medium">
-                      {tx.estimatedAmount} {tx.toToken}
+                      {tx.estimatedAmount || '—'} {tx.toToken}
                     </div>
                     <div className="text-xs text-slate-400">
                       {tx.toNetwork}
@@ -526,6 +981,27 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   />
                 </div>
                 <div className="flex items-center gap-2">
+                  {(ethAddress || stellarAddress) && (
+                    <PinToggle
+                      orderId={tx.id}
+                      pinned={bookmarks.isPinned(tx.id)}
+                      onToggle={(id, pinned) => (pinned ? bookmarks.unpin(id) : bookmarks.pin(id))}
+                    />
+                  )}
+                  {(ethAddress || stellarAddress) && (
+                    <button
+                      type="button"
+                      aria-expanded={selectedDetailsId === tx.id}
+                      onClick={() => toggleOrderDetails(tx.id)}
+                      className={`rounded-full border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                        selectedDetailsId === tx.id
+                          ? 'border-cyan-300 bg-cyan-500/20 text-cyan-200'
+                          : 'border-white/10 bg-white/[0.045] text-slate-300 hover:bg-white/[0.08] hover:text-white'
+                      }`}
+                    >
+                      {selectedDetailsId === tx.id ? 'Hide Details' : 'View Details'}
+                    </button>
+                  )}
                   {isTestnetTx(tx) && (
                     <button
                       onClick={() => toggleExpandTx(tx.id, tx.status === 'pending')}
@@ -551,8 +1027,10 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.refundTxHash && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getRefundExplorerUrl(tx)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
                         title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
                       >
@@ -564,7 +1042,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                           className="h-3.5 w-3.5"
                         />
                         <span>{getRefundNetworkLabel(tx)}</span>
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.refundTxHash}
                         hideDisplay
@@ -596,6 +1074,77 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                 </div>
               </div>
 
+              {selectedDetailsId === tx.id && (
+                <section
+                  aria-label="Transfer transition details"
+                  className="mt-4 rounded-xl border border-cyan-200/15 bg-black/10 p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="font-semibold text-white">Transition history</h3>
+                    <button
+                      type="button"
+                      onClick={dismissSelection}
+                      className="text-xs font-semibold text-slate-400 hover:text-white"
+                    >
+                      Dismiss saved transfer
+                    </button>
+                  </div>
+                  {transitionRequest?.orderId === tx.id && transitionRequest.phase === 'loading' && (
+                    <p role="status" className="mt-3 text-sm text-slate-400">Loading transition history…</p>
+                  )}
+                  {transitionRequest?.orderId === tx.id && transitionRequest.phase === 'error' && (
+                    <div role="alert" className="mt-3 text-sm text-red-200">
+                      <p>Could not load transition history: {transitionRequest.message}</p>
+                      <button
+                        type="button"
+                        onClick={() => setTransitionRetry((retry) => retry + 1)}
+                        className="mt-2 rounded-full border border-red-200/30 px-3 py-1 text-xs font-semibold hover:bg-red-500/10"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {transitionRequest?.orderId === tx.id && transitionRequest.phase === 'loaded' && (
+                    <>
+                      <p className="mt-2 text-sm text-slate-300">
+                        Current coordinator status:{' '}
+                        <span className="font-semibold text-white">
+                          {transitionRequest.history.currentStatus}
+                        </span>
+                      </p>
+                      {transitionRequest.history.events.length === 0 ? (
+                        <p className="mt-3 text-sm text-slate-400">No transitions recorded yet.</p>
+                      ) : (
+                        <ol className="mt-3 space-y-2">
+                          {transitionRequest.history.events.map((event, index) => (
+                            <li
+                              key={`${event.kind}-${event.timestamp}-${index}`}
+                              className="rounded-lg border border-white/10 bg-white/[0.035] px-3 py-2 text-sm"
+                            >
+                              <p className={event.kind === 'refused' ? 'text-amber-200' : 'text-slate-200'}>
+                                {event.kind === 'refused' ? 'Refused attempt' : 'Applied transition'}:{' '}
+                                {event.from ?? 'initial'} → {event.to}
+                              </p>
+                              {event.kind === 'refused' && (
+                                <p className="mt-1 text-xs text-amber-100/70">
+                                  Reason code: {event.reasonCode}
+                                </p>
+                              )}
+                              <time
+                                className="mt-1 block text-xs text-slate-500"
+                                dateTime={new Date(event.timestamp * 1000).toISOString()}
+                              >
+                                {new Date(event.timestamp * 1000).toLocaleString()}
+                              </time>
+                            </li>
+                          ))}
+                        </ol>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
+
               <OrderStaleBanner
                 freshness={classifyOrderFreshness({
                   status: tx.status,
@@ -616,13 +1165,23 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                     amount: tx.amount,
                     fromToken: tx.fromToken,
                     toToken: tx.toToken,
-                    estimatedAmount: tx.estimatedAmount,
+                    estimatedAmount: tx.estimatedAmount || '—',
+                    destinationNetwork: tx.toNetwork,
+                    savedEstimate: tx.estimatedAmount ? {
+                      orderId: tx.onChainOrderId || tx.id,
+                      asset: tx.toToken,
+                      network: tx.toNetwork,
+                      amount: tx.estimatedAmount,
+                    } : null,
+                    recordedAmount: tx.recordedAmount ?? null,
                     status: tx.status,
+                    networkMode: tx.networkMode ?? (isTestnet() ? 'testnet' : 'mainnet'),
                     ethTxHash: tx.ethTxHash,
                     stellarTxHash: tx.stellarTxHash,
                     refundTxHash: tx.refundTxHash,
                     refundNetwork: tx.refundNetwork,
                     timelockUnixSeconds: tx.timelockUnixSeconds,
+                    generatedAt: tx.timestamp,
                   })}
                 />
               )}

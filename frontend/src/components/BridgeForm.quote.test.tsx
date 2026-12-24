@@ -1,6 +1,6 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import BridgeForm from './BridgeForm';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 
@@ -104,6 +104,10 @@ describe('BridgeForm quote freshness', () => {
     });
   });
 
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
   const renderForm = () =>
     render(
       <BridgeForm
@@ -114,78 +118,60 @@ describe('BridgeForm quote freshness', () => {
       />,
     );
 
+  const stubPrices = (respond: () => Response) =>
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) =>
+      String(input).includes('/api/prices')
+        ? respond()
+        : ({ ok: true, status: 200, json: async () => ({}) } as unknown as Response),
+    );
+
   test('refresh quote is accessible and does not call wallet APIs', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes('/api/prices')) return priceResponse();
-      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
-    });
+    const fetchSpy = stubPrices(() => priceResponse());
+    const priceCalls = () =>
+      fetchSpy.mock.calls.filter(([url]) => String(url).includes('/api/prices')).length;
 
     renderForm();
-    await userEvent.type(screen.getByPlaceholderText('0.0'), '1');
-
-    await waitFor(() => expect(fetchSpy.mock.calls.some(([u]) => String(u).includes('/api/prices'))).toBe(true));
-    await waitFor(() => expect(screen.getByTestId('quote-route')).toHaveTextContent('ETH → XLM'));
+    await waitFor(() => expect(screen.getByTestId('price-freshness')).toHaveTextContent('live'));
+    expect(priceCalls()).toBe(1);
 
     const walletCallsBefore = ethereumRequest.mock.calls.length;
-    const refreshButton = screen.getByRole('button', { name: /Refresh quote/i });
-    expect(refreshButton).toBeEnabled();
-    await userEvent.click(refreshButton);
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh quote' }));
 
-    await waitFor(() =>
-      expect(fetchSpy.mock.calls.filter(([u]) => String(u).includes('/api/prices'))).toHaveLength(2),
-    );
+    await waitFor(() => expect(priceCalls()).toBe(2));
     expect(ethereumRequest.mock.calls.length).toBe(walletCallsBefore);
   });
 
-  test('marks expired quotes clearly and keeps the amount usable for retry', async () => {
-    const staleObservedAt = Date.now() - 70_000;
-    let priceCalls = 0;
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes('/api/prices')) {
-        priceCalls += 1;
-        return priceResponse({
-          fetchedAt: priceCalls === 1 ? staleObservedAt : Date.now(),
-        });
-      }
-      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
-    });
-
+  test('blocks submit on an expired quote and keeps the amount usable for retry', async () => {
+    stubPrices(() => priceResponse());
     renderForm();
     const input = screen.getByPlaceholderText('0.0');
     await userEvent.type(input, '1');
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Bridge' })).toBeEnabled());
 
-    await waitFor(() => expect(screen.getByText(/Quote expired\. The estimate/i)).toBeInTheDocument());
-    // The form state stays usable.
+    const later = Date.now() + 70_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => later);
+
+    // The form re-renders once a second, which is when the age is re-read.
+    await waitFor(() => expect(screen.getByText(/Quote expired\. The estimate/i)).toBeInTheDocument(), {
+      timeout: 3_000,
+    });
     expect(input).toHaveValue('1');
-    expect(screen.getByRole('button', { name: /Quote Expired/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Quote Expired' })).toBeDisabled();
 
-    const retryButton = screen.getByRole('button', { name: /Retry quote/i });
-    expect(retryButton).toBeInTheDocument();
-    await userEvent.click(retryButton);
+    await userEvent.click(screen.getByRole('button', { name: 'Retry quote' }));
 
-    await waitFor(() => expect(priceCalls).toBe(2));
     await waitFor(() => expect(screen.queryByText(/Quote expired\. The estimate/i)).not.toBeInTheDocument());
     expect(input).toHaveValue('1');
+    expect(screen.getByRole('button', { name: 'Bridge' })).toBeEnabled();
   });
 
-  test('shows an accessible retry control when the price feed fails', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.includes('/api/prices')) {
-        return new Response(JSON.stringify({ error: 'down' }), {
-          status: 503,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
-      return { ok: true, status: 200, json: async () => ({}) } as unknown as Response;
-    });
-
+  test('a device clock ahead of the relayer does not expire a new quote', async () => {
+    stubPrices(() => priceResponse({ fetchedAt: Date.now() - 120_000 }));
     renderForm();
     await userEvent.type(screen.getByPlaceholderText('0.0'), '1');
 
-    await waitFor(() => expect(screen.getByText(/Live price feed unreachable/i)).toBeInTheDocument());
-    expect(screen.getByRole('button', { name: /Retry quote/i })).toBeEnabled();
+    await waitFor(() => expect(screen.getByTestId('price-freshness')).toHaveTextContent('live'));
+    expect(screen.queryByText(/Quote expired/i)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Bridge' })).toBeEnabled();
   });
 });

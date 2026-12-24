@@ -1,24 +1,19 @@
-/** Tell the relayer someone opened the app so chain pollers stay attentive. */
-export function pingBackendWake(): void {
+function wakeUrl(): string {
   const apiBase = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
-  fetch(`${apiBase}/api/health`, { method: 'GET', keepalive: true }).catch(() => {
-    // Best-effort — site works without it; order creation also wakes pollers.
-  });
+  return `${apiBase}/api/wake`;
 }
 
 /**
- * Re-check coordinator health after an explicit user retry.
- * Never creates an order and never touches wallet APIs.
+ * Tell the relayer someone opened the app so chain pollers stay attentive.
+ * Resolves once the wake request settles; it never touches an order route.
  */
 export async function wakeBackend(): Promise<void> {
-  const apiBase = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
-  try {
-    await fetch(`${apiBase}/api/health`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      keepalive: true,
-    });
-  } catch {
-    // Health status is refreshed by the caller; this wake is best-effort.
-  }
+  await fetch(wakeUrl(), { method: 'GET', keepalive: true });
+}
+
+/** Best-effort wake that never rejects. */
+export function pingBackendWake(): void {
+  void wakeBackend().catch(() => {
+    // Best-effort — site works without it; order creation also wakes pollers.
+  });
 }

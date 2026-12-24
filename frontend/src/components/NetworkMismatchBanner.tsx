@@ -1,19 +1,12 @@
 import { useState } from 'react';
 import type { NetworkModeState } from '../lib/useNetworkMode';
-import * as networkConfig from '../config/networks';
+import {
+  isMainnetEnabled,
+  STELLAR_MAINNET_PASSPHRASE,
+  STELLAR_TESTNET_PASSPHRASE,
+} from '../config/networks';
+
 import type { RecoveredOrder } from '../lib/orderRecovery';
-
-const STELLAR_MAINNET_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
-const STELLAR_TESTNET_PASSPHRASE = 'Test SDF Network ; September 2015';
-
-function isMainnetEnabledSafe(): boolean {
-  try {
-    const fn = (networkConfig as any).isMainnetEnabled;
-    return typeof fn === 'function' ? Boolean(fn()) : false;
-  } catch {
-    return false;
-  }
-}
 
 interface Props {
   networkState: NetworkModeState;
@@ -89,7 +82,7 @@ export default function NetworkMismatchBanner({
       !freighterMatches &&
       freighterNetworkPassphrase === STELLAR_MAINNET_PASSPHRASE);
 
-  const showSwitchAppToWallet = isMainnetEnabledSafe() || !walletWantsMainnet;
+  const showSwitchAppToWallet = isMainnetEnabled() || !walletWantsMainnet;
 
   const onSwitchAppToWallet = async () => {
     setBusy(true);

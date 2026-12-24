@@ -439,3 +439,5 @@ export function OrderStatusTimeline({ orderId, fetchOrder }: OrderStatusTimeline
     </section>
   );
 }
+
+export { OrderStatusTimeline as AuditGateTimeline } from "./OrderStatusTimeline";

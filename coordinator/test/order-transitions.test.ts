@@ -160,6 +160,7 @@ describe("GET /api/orders/:id/transitions", () => {
 
     const res = await request(app).get(`/api/orders/${order.publicId}/transitions`).expect(200);
 
+    expect(res.body.status).toBe("secret_revealed");
     expect(res.body.transitions).toHaveLength(4);
     expect(res.body.transitions.map((transition: any) => transition.to)).toEqual([
       "announced",
@@ -169,6 +170,37 @@ describe("GET /api/orders/:id/transitions", () => {
     ]);
     expect(JSON.stringify(res.body)).not.toContain("preimage");
     expect(JSON.stringify(res.body)).not.toContain(PREIMAGE);
+  });
+
+  it("rejects transition history requests for another network", async () => {
+    const db = await freshDb();
+    const orders = buildOrderService(db);
+    const app = express();
+    app.use(express.json());
+    app.use("/api", ordersRoutes(orders, { network: "testnet" }));
+    const order = await orders.announce({
+      direction: "eth_to_xlm",
+      hashlock: VALID_HASHLOCK,
+      srcChain: "ethereum",
+      srcAddress: VALID_ETH_ADDR,
+      srcAsset: "native",
+      srcAmount: "100",
+      srcSafetyDeposit: "10",
+      dstChain: "stellar",
+      dstAddress: VALID_STELLAR_ADDR,
+      dstAsset: "native",
+      dstAmount: "100"
+    });
+
+    await request(app)
+      .get(`/api/orders/${order.publicId}/transitions?network=mainnet`)
+      .expect(400)
+      .expect(({ body }) => expect(body.error).toBe("network_mismatch"));
+
+    await request(app)
+      .get(`/api/orders/${order.publicId}?network=mainnet`)
+      .expect(400)
+      .expect(({ body }) => expect(body.error).toBe("network_mismatch"));
   });
 
   it("returns refund transitions for a refunded order", async () => {

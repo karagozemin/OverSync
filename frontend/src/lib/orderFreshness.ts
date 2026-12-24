@@ -3,11 +3,23 @@ import { fetchOrderById, type RecoveredOrder } from './orderRecovery';
 /**
  * orderFreshness.ts
  *
- * Two related helpers:
- *   1. Order lifecycle freshness (classifyOrderFreshness) used by the history
- *      list to show calm progress hints.
- *   2. Restored-order freshness checks (isOrderStale / checkOrderFreshness)
- *      used by BridgeForm recovery after a reload.
+ * Pure helper that classifies how "fresh" a pending cross-chain order is,
+ * based on how long it has spent in each lifecycle stage.
+ *
+ * Classification ladder (mutually exclusive, checked in priority order):
+ *
+ *   fresh         – progressing normally, nothing to surface to the user
+ *   pending       – a bit slower than expected but within tolerance
+ *   stale         – stuck longer than expected; show a calm "check back" hint
+ *   refund-soon   – timelock is approaching expiry; remind the user they CAN refund
+ *   refund-eligible – timelock has passed; user can refund right now
+ *
+ * Terminal statuses (completed / refunded / failed / cancelled) always return
+ * "fresh" so the banner never renders on finished orders.
+ *
+ * All thresholds are in milliseconds and are intentionally conservative:
+ * cross-chain swaps legitimately take a few minutes, so we wait long enough
+ * before flagging anything.
  *
  * No RPC calls are made here. All inputs come from coordinator API fields.
  */
@@ -51,7 +63,7 @@ const TERMINAL_STATUSES = new Set([
   'cancelled', // UI-side alias for refunded
 ]);
 
-// ─── Lifecycle freshness ────────────────────────────────────────────────────
+// ─── Public API ─────────────────────────────────────────────────────────────
 
 export interface OrderFreshnessInput {
   /**
@@ -144,7 +156,12 @@ export function classifyOrderFreshness(input: OrderFreshnessInput): FreshnessRes
   };
 }
 
-// ─── Restored order freshness ───────────────────────────────────────────────
+// ─── Internal helpers ────────────────────────────────────────────────────────
+
+function fresh(): FreshnessResult {
+  return { label: 'fresh', hint: '' };
+}
+
 
 export interface OrderFreshnessOptions {
   now?: number;
@@ -165,7 +182,7 @@ export interface OrderFreshnessOptions {
  */
 export function isOrderStale(
   order: RecoveredOrder | null | undefined,
-  options?: OrderFreshnessOptions,
+  options?: OrderFreshnessOptions
 ): boolean {
   if (!order) return false;
 
@@ -222,7 +239,7 @@ export function isOrderStale(
  */
 export async function checkOrderFreshness(
   orderId: string,
-  options?: OrderFreshnessOptions,
+  options?: OrderFreshnessOptions
 ): Promise<{ order: RecoveredOrder; isStale: boolean }> {
   const order = await fetchOrderById(orderId, {
     baseUrl: options?.baseUrl,
@@ -235,10 +252,4 @@ export async function checkOrderFreshness(
 
   const isStale = isOrderStale(order, options);
   return { order, isStale };
-}
-
-// ─── Internal helpers ────────────────────────────────────────────────────────
-
-function fresh(): FreshnessResult {
-  return { label: 'fresh', hint: '' };
 }

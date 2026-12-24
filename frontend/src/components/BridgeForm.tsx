@@ -1,4 +1,8 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { usePriceRate } from '../hooks/usePriceRate';
+import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
+import PriceRatePanel from './PriceRatePanel';
+import { classifyQuoteFreshness } from '../lib/quoteFreshness';
 import { 
   Horizon, 
   Asset, 
@@ -10,17 +14,13 @@ import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
-import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
+import { AlertTriangle, ArrowDownUp, CheckCircle2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import { wakeBackend } from '../lib/wakeBackend';
 import NetworkMismatchBanner from './NetworkMismatchBanner';
-import OrderStaleBanner from './OrderStaleBanner';
-import RefundDialog from '../features/refund/RefundDialog';
-import type { Address } from 'viem';
+import OrderRecoveryBanner from './OrderRecoveryBanner';
 import {
   getActiveOrderId,
-  setActiveOrderId,
-  clearActiveOrderId,
   getActiveOrder,
   setActiveOrder,
   clearActiveOrder,
@@ -28,8 +28,9 @@ import {
   type RecoveredOrder,
 } from '../lib/orderRecovery';
 import { isOrderStale, checkOrderFreshness } from '../lib/orderFreshness';
-import { useRouteQuote } from '../hooks/useRouteQuote';
-import { QUOTE_TTL_MS } from '../lib/quoteFreshness';
+import RefundDialog from '../features/refund/RefundDialog';
+import type { Address } from 'viem';
+
 
 // Web3 imports for contract interaction
 declare global {
@@ -51,30 +52,6 @@ export interface BridgeFormProps {
   onClaim?: (order: RecoveredOrder) => Promise<void>;
   onRefund?: (order: RecoveredOrder) => Promise<void>;
 }
-
-const SAFE_NETWORK_STATE: NetworkModeState = {
-  mode: 'testnet',
-  requestedMode: 'testnet',
-  expectedEthChainIdHex: '0xaa36a7',
-  expectedStellarPassphrase: 'Test SDF Network ; September 2015',
-  metamaskChainId: null,
-  metamaskConnected: false,
-  metamaskMatches: true,
-  freighterNetworkPassphrase: null,
-  freighterConnected: false,
-  freighterMatches: true,
-  hasAnyMismatch: false,
-  guard: {
-    mode: 'testnet',
-    isMainnetEnabled: false,
-    status: 'testnet',
-    reason: 'Testnet mode is active. Only Sepolia and Stellar Testnet operations are supported.',
-    disableUiActions: false,
-  },
-  setMode: async () => ({ ok: true }),
-  syncWalletsToAppMode: async () => ({ ok: true }),
-  refreshWalletNetworks: () => {},
-};
 
   // Fixed token information
 const ETH_TOKEN = {
@@ -206,29 +183,14 @@ const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
   : import.meta.env.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
+
+// One fetcher for the module, so every render hands the hook the same function.
+const priceFetcher = createPriceFetcher(API_BASE_URL);
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
-export default function BridgeForm({
-  ethAddress,
-  stellarAddress,
-  signStellarTransaction,
-  networkState: propNetworkState,
-  initialOrderId,
-  onClaim,
-  onRefund,
-}: BridgeFormProps) {
-  const networkState = propNetworkState ?? SAFE_NETWORK_STATE;
+export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const backendState = useBackendStatus() as any;
-  const backendStatus = backendState.status;
-  const backendLoading = Boolean(
-    backendState.isLoading ??
-    (backendState.loading ?? (backendStatus === 'loading' || backendStatus === 'checking')),
-  );
-  const backendReady = Boolean(
-    backendState.isReady ?? (backendStatus === 'ready' || backendStatus === 'reachable'),
-  );
-  const refreshBackendStatus = backendState.refresh ?? backendState.retry ?? (() => {});
+  const { status: backendStatus, isReady: backendReady, isLoading: backendLoading, refresh: refreshBackendStatus } = useBackendStatus();
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -286,8 +248,6 @@ export default function BridgeForm({
 
   // Unified active/restored order state
   const [order, setOrder] = useState<RecoveredOrder | null>(null);
-  const [_isOrderLoading, setIsOrderLoading] = useState(false);
-  const [_orderRecoveryError, setOrderRecoveryError] = useState<string | null>(null);
 
   // Freshness state
   const [isStale, setIsStale] = useState(false);
@@ -318,8 +278,6 @@ export default function BridgeForm({
 
     activeOrderIdRef.current = idToRestore;
     setOrderId(idToRestore);
-    setIsOrderLoading(true);
-    setOrderRecoveryError(null);
 
     // If an existing order was saved locally for this id, restore it immediately so the UI is visible
     const cachedOrder = getActiveOrder();
@@ -332,19 +290,19 @@ export default function BridgeForm({
       setIsStale(isOrderStale(cachedOrder));
     }
 
+    const controller = new AbortController();
     setIsCheckingFreshness(true);
 
-    checkOrderFreshness(idToRestore)
+    checkOrderFreshness(idToRestore, { signal: controller.signal })
       .then((result) => {
         // Late response guard: ignore response for a different or older order id
-        if (!isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
+        if (controller.signal.aborted || !isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
           return;
         }
 
         setOrder(result.order);
         setOrderId(result.order.id);
         setOrderCreated(true);
-        setActiveOrderId(result.order.id);
         setActiveOrder(result.order);
 
         if (result.order.direction) {
@@ -355,16 +313,16 @@ export default function BridgeForm({
         setFreshnessError(null);
       })
       .catch((err: any) => {
-        if (!isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
+        if (controller.signal.aborted || !isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
           return;
         }
         // Keep the restored order visible if the freshness request fails, with an explicit retry
         setFreshnessError(err?.message || 'Freshness verification failed');
       })
       .finally(() => {
-        setIsOrderLoading(false);
-        setIsCheckingFreshness(false);
+        if (!controller.signal.aborted) setIsCheckingFreshness(false);
       });
+    return () => controller.abort();
   }, [initialOrderId]);
 
   // Freshness check with explicit retry; keeps restored order visible on failure
@@ -394,14 +352,17 @@ export default function BridgeForm({
   const targetNetworkMode: 'testnet' | 'mainnet' =
     order?.networkMode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet');
 
-  const isWalletNetworkMismatch = Boolean(networkState.hasAnyMismatch);
+  const isWalletNetworkMismatch = Boolean(networkState?.hasAnyMismatch);
   const isOrderNetworkMismatch = Boolean(
-    networkState.hasAnyMismatch ||
-    (order?.networkMode && networkState.mode !== order.networkMode)
+    networkState?.hasAnyMismatch ||
+    (order?.networkMode && (networkState?.mode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet')) !== order.networkMode)
   );
 
+  const canActOnOrder = backendReady && order && !isStale && !isOrderNetworkMismatch &&
+    !isCheckingFreshness && !freshnessError && !networkState?.guard?.disableUiActions;
+
   const handleClaim = async () => {
-    if (!order || isStale || isOrderNetworkMismatch || isClaiming) return;
+    if (!canActOnOrder || isClaiming) return;
     setIsClaiming(true);
     try {
       if (onClaim) {
@@ -417,7 +378,7 @@ export default function BridgeForm({
   };
 
   const handleRefund = async () => {
-    if (!order || isStale || isOrderNetworkMismatch || isRefunding) return;
+    if (!canActOnOrder || isRefunding) return;
     setIsRefunding(true);
     try {
       if (onRefund) {
@@ -436,44 +397,36 @@ export default function BridgeForm({
     }
   };
   
+  // Real-time exchange rate state.
+  //
+  // Quotes come from the relayer's /api/prices endpoint, which proxies
+  // CoinGecko through a stale-while-revalidate cache (fresh for 15s, served
+  // stale up to 60s while a background refresh runs). We deliberately do NOT
+  // call CoinGecko from the browser any more — that path is blocked by CORS
+  // in production and used to silently fall back to a hardcoded 10,000
+  // XLM/ETH rate, which diverged from what the relayer actually settled at
+  // swap time. That is the bug behind "I expected 0.07 ETH but only got
+  // 0.024 ETH" reports.
+  // The rate is owned by `usePriceRate`: it refreshes on a freshness window, on source change and on
+  // demand, never because the amount changed. Edits recompute the estimate locally below.
+  const priceRate = usePriceRate({
+    source: direction,
+    fetchPrices: priceFetcher,
+    fallbackRate: ETH_TO_XLM_RATE,
+  });
+  const exchangeRate = priceRate.rate;
+  // Age is measured from when this browser received the rate, so a wrong device
+  // clock cannot expire a quote that has just arrived.
+  const quoteExpired =
+    classifyQuoteFreshness(priceRate.lastUpdated?.getTime() ?? null, Date.now()) === 'expired';
+  const estimatedAmount = useMemo(
+    () => estimateAmount(direction, amount, exchangeRate),
+    [direction, amount, exchangeRate]
+  );
+  
   // From ve To tokenları
   const fromToken = direction === 'eth_to_xlm' ? ETH_TOKEN : XLM_TOKEN;
   const toToken = direction === 'eth_to_xlm' ? XLM_TOKEN : ETH_TOKEN;
-
-  // Per-route price quotes. Quotes come from the relayer's /api/prices
-  // endpoint, cached server-side with stale-while-revalidate. Each route keeps
-  // its own request identity, observation time and freshness; late replies for
-  // an older amount or the route the user already left are discarded.
-  const {
-    active: activeQuote,
-    freshness: quoteFreshness,
-    isLoading: isLoadingRate,
-    refresh: refreshQuote,
-  } = useRouteQuote({
-    route: direction,
-    amount,
-    apiBaseUrl: API_BASE_URL,
-    ttlMs: QUOTE_TTL_MS,
-  });
-
-  const exchangeRate = activeQuote.quote?.xlmPerEth ?? ETH_TO_XLM_RATE;
-  const xlmUsdPrice = activeQuote.quote?.xlmUsd ?? null;
-  const ethUsdPrice = activeQuote.quote?.ethUsd ?? null;
-  const priceSource = activeQuote.quote?.source ?? (activeQuote.status === 'error' ? 'fallback' : null);
-  const rateLastUpdated = activeQuote.observedAt !== null ? new Date(activeQuote.observedAt) : null;
-  const hasQuoteValue = activeQuote.quote !== null || activeQuote.status === 'error';
-  const quoteExpired = quoteFreshness === 'expired';
-  const hasUsableAmount = amount.trim().length > 0 && Number.isFinite(Number(amount));
-
-  const estimatedAmount = useMemo(() => {
-    if (!hasUsableAmount || !hasQuoteValue) return '';
-    const inputAmount = parseFloat(amount);
-    if (!Number.isFinite(inputAmount)) return '';
-    if (direction === 'eth_to_xlm') {
-      return (inputAmount * exchangeRate).toFixed(2);
-    }
-    return (inputAmount / exchangeRate).toFixed(6);
-  }, [amount, hasUsableAmount, hasQuoteValue, direction, exchangeRate]);
 
   // Fetch balance when direction or addresses change
   useEffect(() => {
@@ -545,6 +498,7 @@ export default function BridgeForm({
     };
   }, [direction, ethAddress, stellarAddress, networkInfo.stellar.horizonUrl]);
   
+  
   // Yön değiştirme
   const handleSwapDirection = () => {
     setDirection(prev => prev === 'eth_to_xlm' ? 'xlm_to_eth' : 'eth_to_xlm');
@@ -599,6 +553,12 @@ export default function BridgeForm({
       return;
     }
     
+    const amountBaseUnits = parseAmountToBaseUnits(amount, fromToken.decimals);
+    if (amountBaseUnits === null || amountBaseUnits === 0n) {
+      alert(`Enter a positive amount with at most ${fromToken.decimals} decimal places.`);
+      return;
+    }
+
     setIsSubmitting(true);
     setStatusMessage('Hazırlanıyor...');
     
@@ -674,11 +634,6 @@ export default function BridgeForm({
         'DIRECTION': direction
       });
       
-      const amountBaseUnits = parseAmountToBaseUnits(amount, fromToken.decimals);
-      if (amountBaseUnits === null) {
-        throw new Error('Invalid amount for the selected token');
-      }
-
       const orderRequest = {
         fromChain: direction === 'eth_to_xlm' ? 'ethereum' : 'stellar',
         toChain: direction === 'eth_to_xlm' ? 'stellar' : 'ethereum',
@@ -1323,10 +1278,8 @@ export default function BridgeForm({
     setOrder(null);
     activeOrderIdRef.current = null;
     clearActiveOrder();
-    clearActiveOrderId();
     setIsStale(false);
     setFreshnessError(null);
-    setOrderRecoveryError(null);
   };
 
   // Check if wallets are connected
@@ -1337,11 +1290,11 @@ export default function BridgeForm({
   const backendStatusLabel = useMemo(() => {
     if (backendLoading) return 'Checking coordinator...';
     if (!backendReady) {
-      const rawStatus = String(backendStatus);
-      if (rawStatus === 'down' || rawStatus === 'unavailable') return 'Coordinator is down';
-      if (rawStatus === 'not-ready' || rawStatus === 'degraded') return 'Coordinator is starting up';
+      if (backendStatus === 'unavailable') return 'Coordinator is down';
+      if (backendStatus === 'degraded') return 'Coordinator is starting up';
       return 'Coordinator is not ready';
     }
+    if (backendStatus === 'slow') return 'Coordinator is responding slowly';
     return null;
   }, [backendLoading, backendReady, backendStatus]);
 
@@ -1350,8 +1303,9 @@ export default function BridgeForm({
     wakeInFlightRef.current = true;
     setIsWakingBackend(true);
     try {
-      // Wake must only re-check health; it must never post an order.
-      await wakeBackend();
+      // Wake must only re-check health; it must never post an order. A failed
+      // wake request still needs to update the banner via the health probe.
+      await wakeBackend().catch(() => {});
       await refreshBackendStatus();
     } catch (err) {
       console.warn('wakeBackend failed:', err);
@@ -1403,7 +1357,7 @@ export default function BridgeForm({
     <div className="w-full rounded-[1.25rem] p-4 swap-card-bg swap-card-border md:p-5 lg:p-6">
       {orderCreated ? (
         <div className="space-y-6 text-center">
-          {isOrderNetworkMismatch && (
+          {isOrderNetworkMismatch && networkState && (
             <div className="mb-4 text-left">
               <NetworkMismatchBanner
                 networkState={networkState}
@@ -1414,7 +1368,7 @@ export default function BridgeForm({
           )}
 
           <div className="text-left">
-            <OrderStaleBanner
+            <OrderRecoveryBanner
               order={order}
               isStale={isStale}
               freshnessError={freshnessError}
@@ -1463,7 +1417,7 @@ export default function BridgeForm({
             <button
               type="button"
               onClick={handleClaim}
-              disabled={isStale || isOrderNetworkMismatch || isClaiming}
+              disabled={!canActOnOrder || isClaiming}
               aria-label="Claim order"
               className="button-hover-scale flex-1 rounded-full py-3 font-semibold transition bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-50 border border-cyan-400/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -1472,7 +1426,7 @@ export default function BridgeForm({
             <button
               type="button"
               onClick={handleRefund}
-              disabled={isStale || isOrderNetworkMismatch || isRefunding}
+              disabled={!canActOnOrder || isRefunding}
               aria-label="Refund order"
               className="button-hover-scale flex-1 rounded-full py-3 font-semibold transition bg-amber-500/20 hover:bg-amber-500/30 text-amber-50 border border-amber-400/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -1490,7 +1444,7 @@ export default function BridgeForm({
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-3">
-          {isWalletNetworkMismatch && (
+          {isWalletNetworkMismatch && networkState && (
             <div className="mb-3">
               <NetworkMismatchBanner networkState={networkState} />
             </div>
@@ -1502,15 +1456,15 @@ export default function BridgeForm({
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={refreshQuote}
-                disabled={!hasUsableAmount || isLoadingRate}
+                onClick={() => void priceRate.refresh()}
+                disabled={priceRate.isRefreshing}
                 className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50 disabled:cursor-not-allowed disabled:opacity-50"
                 title="Refresh quote"
                 aria-label="Refresh quote"
               >
-                <RefreshCw className={`h-4 w-4 ${isLoadingRate ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`h-4 w-4 ${priceRate.isRefreshing ? 'animate-spin' : ''}`} />
               </button>
-              <button type="button" aria-label="Settings" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Bridge settings">
+              <button type="button" className="rounded-full border border-cyan-200/15 bg-white/[0.055] p-2 text-slate-300 transition hover:border-cyan-200/35 hover:bg-cyan-200/10 hover:text-cyan-50" title="Bridge settings" aria-label="Bridge settings">
                 <Settings2 className="h-4 w-4" />
               </button>
             </div>
@@ -1586,7 +1540,7 @@ export default function BridgeForm({
 
           {/* Direction Button */}
           <div className="relative z-10 -my-2 flex justify-center">
-                        <button
+            <button
               type="button"
               onClick={handleSwapDirection}
               aria-label="Swap direction"
@@ -1627,90 +1581,35 @@ export default function BridgeForm({
           </div>
 
           {/* Exchange Rate Info */}
-          <div className="surface-panel rounded-2xl p-2.5">
-              <div className="mb-1.5 flex items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-cyan-200">
-                  <span>Exchange rate</span>
-                  <span className="text-[10px] font-normal text-slate-500" data-testid="quote-route">
-                    {fromToken.symbol} → {toToken.symbol}
-                  </span>
-                  {quoteFreshness === 'fresh' && priceSource && priceSource !== 'fallback' && (
-                    <span
-                      className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-emerald-300"
-                      title={priceSource === 'cache' ? 'Served from 60s server-side cache' : 'Fresh from CoinGecko'}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      live
-                    </span>
-                  )}
-                  {priceSource === 'fallback' && (
-                    <span
-                      className="text-[10px] uppercase tracking-wide text-indigo-200"
-                      title="The relayer price feed is unreachable; this is a hardcoded estimate."
-                    >
-                      fallback
-                    </span>
-                  )}
-                  {quoteExpired && (
-                    <span
-                      role="status"
-                      aria-label="Quote expired"
-                      className="text-[10px] uppercase tracking-wide text-amber-300"
-                      title="Quote is older than 60 seconds."
-                    >
-                      expired
-                    </span>
-                  )}
-                </div>
-                {isLoadingRate ? (
-                  <div className="flex items-center gap-1 text-xs text-cyan-200">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Updating...
-                  </div>
-                ) : (
-                  <div className="text-xs text-slate-400">
-                    {rateLastUpdated && `${quoteExpired ? 'Expired' : 'Updated'} ${rateLastUpdated.toLocaleTimeString()}`}
-                  </div>
-                )}
-              </div>
-              <div className="text-xs text-white">
-                1 ETH = {exchangeRate.toLocaleString(undefined, { maximumFractionDigits: 2 })} XLM
-                <span className="ml-1.5 text-slate-500">
-                  · 1 XLM = {(1 / exchangeRate).toLocaleString(undefined, { maximumFractionDigits: 8 })} ETH
-                </span>
-              </div>
-              {ethUsdPrice !== null && xlmUsdPrice !== null && (
-                <div className="mt-1 text-[11px] text-slate-400">
-                  ETH ${ethUsdPrice.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                  <span className="mx-1.5 text-slate-600">·</span>
-                  XLM ${xlmUsdPrice.toLocaleString(undefined, { maximumFractionDigits: 4 })}
-                  <span className="mx-1.5 text-slate-600">·</span>
-                  via relayer (CoinGecko, 15s SWR)
-                </div>
-              )}
-              {(quoteExpired || activeQuote.status === 'error') && (
-                <div
-                  role="alert"
-                  className="mt-2 flex flex-col gap-2 rounded-xl border border-amber-400/25 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100 sm:flex-row sm:items-center sm:justify-between"
-                >
-                  <span>
-                    {quoteExpired
-                      ? 'Quote expired. The estimate may be out of date.'
-                      : "Live price feed unreachable. Final swap amount will use the relayer's price at execution time and may differ."}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={refreshQuote}
-                    disabled={!hasUsableAmount || isLoadingRate}
-                    aria-label="Retry quote"
-                    className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-amber-200/40 bg-amber-200/10 px-3 py-1 text-xs font-semibold text-amber-50 transition hover:border-amber-100/60 hover:bg-amber-200/20 disabled:cursor-not-allowed disabled:opacity-60"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${isLoadingRate ? 'animate-spin' : ''}`} />
-                    {isLoadingRate ? 'Retrying...' : 'Retry quote'}
-                  </button>
-                </div>
-              )}
-          </div>
+          <PriceRatePanel
+            rate={priceRate.rate}
+            ethUsd={priceRate.ethUsd}
+            xlmUsd={priceRate.xlmUsd}
+            priceSource={priceRate.priceSource}
+            freshness={priceRate.freshness}
+            lastUpdated={priceRate.lastUpdated}
+            isRefreshing={priceRate.isRefreshing}
+            error={priceRate.error}
+            onRefresh={() => void priceRate.refresh()}
+          />
+          {quoteExpired && (
+            <div
+              role="alert"
+              className="flex flex-col gap-2 rounded-xl border border-amber-400/25 bg-amber-500/10 px-2.5 py-2 text-[11px] text-amber-100 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <span>Quote expired. The estimate may be out of date.</span>
+              <button
+                type="button"
+                onClick={() => void priceRate.refresh()}
+                disabled={priceRate.isRefreshing}
+                aria-label="Retry quote"
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-full border border-amber-200/40 bg-amber-200/10 px-3 py-1 text-xs font-semibold text-amber-50 transition hover:border-amber-100/60 hover:bg-amber-200/20 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3 w-3 ${priceRate.isRefreshing ? 'animate-spin' : ''}`} />
+                {priceRate.isRefreshing ? 'Retrying...' : 'Retry quote'}
+              </button>
+            </div>
+          )}
           
           {/* Status Message */}
           {statusMessage && (
@@ -1784,23 +1683,23 @@ export default function BridgeForm({
               : networkState?.guard?.disableUiActions
                 ? 'Mainnet Gated'
                 : backendNotReady
-                  ? (backendLoading ? 'Bridge — checking coordinator...' : 'Bridge — coordinator not ready')
+                  ? (backendLoading ? 'Checking coordinator...' : 'Coordinator not ready')
                 : isBlocked
                   ? 'Network Mismatch'
-                  : quoteExpired
-                    ? 'Quote Expired'
-                    : isSubmitting
-                      ? statusMessage || 'Processing...'
+                  : isSubmitting
+                    ? statusMessage || 'Processing...'
+                    : quoteExpired
+                      ? 'Quote Expired'
                       : 'Bridge'
             }
           </button>
         </form>
       )}
 
-      {showRefundDialog && order?.src?.orderId && ethAddress && (
+      {showRefundDialog && canActOnOrder && order.src?.orderId && ethAddress && (
         <RefundDialog
-          coordinatorOrderId={order.id}
           userAddress={ethAddress as Address}
+          coordinatorOrderId={order.id}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}
           amountWei={order.src.amount ?? '0'}

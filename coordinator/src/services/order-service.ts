@@ -1,9 +1,11 @@
 import type { Logger } from "pino";
 import { z } from "zod";
 import {
+  DIRECTIONS,
   OrdersRepository,
   type OrderRow,
   type OrderSnapshot,
+  type OrderHistoryPage,
   type OrderRejectedTransition,
   type AnnounceOrderInput,
   type OrderMetrics,
@@ -30,6 +32,10 @@ import {
   QuoteAmountMismatchError,
   QuoteTermsMismatchError
 } from "./quote-service.js";
+import {
+  reduceOrderStateDurations,
+  type OrderDurationBreakdown
+} from "./order-durations.js";
 import { loadConfig } from "../config.js";
 import {
   validateTimelocksAtCreation,
@@ -58,7 +64,7 @@ export const ORDER_SERVICE_WRITER = "order-service";
 const DEFAULT_HISTORY_LIMIT = 50;
 
 export const announceSchema = z.object({
-  direction: z.enum(["eth_to_xlm", "xlm_to_eth"]),
+  direction: z.enum(DIRECTIONS),
   hashlock: z.string().regex(HEX32, "hashlock must be 0x + 64 hex chars").refine(
     (v) => v.toLowerCase() !== ZERO_HASHLOCK.toLowerCase(),
     "hashlock must not be all zeros"
@@ -227,9 +233,26 @@ export interface OrderService {
   history(
     address: string,
     limit?: number,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]>;
+  historyPage(
+    address: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot?: boolean,
+    direction?: Direction,
+    range?: { from?: number; to?: number }
+  ): Promise<OrderHistoryPage>;
+  /** Newest persisted observation (unix seconds) for the address, or null. */
+  getLatestObservation(address: string): Promise<number | null>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
+  getDurations(
+    publicId: string,
+    referenceTimestamp?: number
+  ): Promise<OrderDurationBreakdown | null>;
   getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
   findByHashlock(hashlock: string): Promise<OrderRow | null>;
   findByPreimage(preimage: string): Promise<OrderRow | null>;
@@ -350,17 +373,68 @@ export class OrderService {
    * Cursor-based history page. `before` is the validated keyset from the
    * previous page; omit it for the first page. `limit` defaults to a full page
    * so a bare `history(address)` still works for non-paginated callers.
+   * `direction` narrows the query itself, so `limit` counts matching orders.
    */
   history(
     address: string,
     limit = DEFAULT_HISTORY_LIMIT,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]> {
-    return this.repo.findByAddressPage(address, limit, before);
+    return this.repo.findByAddressPage(address, limit, before, direction, range);
+  }
+
+  historyPage(
+    address: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot = false,
+    direction?: Direction,
+    range?: { from?: number; to?: number }
+  ): Promise<OrderHistoryPage> {
+    return this.repo.findByAddressHistoryPage(
+      address,
+      limit,
+      before,
+      snapshotId,
+      captureSnapshot,
+      direction,
+      range
+    );
+  }
+
+  getLatestObservation(address: string): Promise<number | null> {
+    return this.repo.getLatestObservation(address);
   }
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {
     return this.repo.getTransitions(publicId);
+  }
+
+  /**
+   * Read-only duration breakdown over applied transition summaries. Refused
+   * attempts are excluded because `getTransitions` returns applied summaries
+   * only. Returns null when the order does not exist.
+   */
+  async getDurations(
+    publicId: string,
+    referenceTimestamp: number = Math.floor(Date.now() / 1000)
+  ): Promise<OrderDurationBreakdown | null> {
+    const order = await this.repo.findByPublicId(publicId);
+    if (!order) return null;
+    const transitions = await this.repo.getTransitions(publicId);
+    const reduced = reduceOrderStateDurations(transitions, referenceTimestamp);
+    return {
+      orderId: order.publicId,
+      currentState: reduced.currentState ?? order.status,
+      referenceTimestamp,
+      completedIntervals: reduced.completedIntervals,
+      currentStateEnteredAt: reduced.currentStateEnteredAt,
+      currentStateAgeSeconds: reduced.currentStateAgeSeconds,
+      gaps: reduced.gaps
+    };
   }
 
   /**
