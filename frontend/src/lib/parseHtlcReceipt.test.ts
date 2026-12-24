@@ -1,5 +1,5 @@
 import { describe, test, expect, vi } from 'vitest';
-import { parseHtlcReceipt } from './parseHtlcReceipt';
+import { buildHtlcReceipt, parseHtlcReceipt } from './parseHtlcReceipt';
 import { decodeEventLog } from 'viem';
 
 vi.mock('viem', async () => {
@@ -14,6 +14,31 @@ describe('parseHtlcReceipt', () => {
   test('returns null for empty logs', () => {
     expect(parseHtlcReceipt([])).toBeNull();
     expect(parseHtlcReceipt(null)).toBeNull();
+  });
+
+  describe('buildHtlcReceipt', () => {
+    test('renders a partial receipt when one public reference is invalid', () => {
+      const stellarTxHash = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0c1d2e3f4a5b6c7d8e9f0a1b0';
+      const receipt = buildHtlcReceipt({
+        orderId: '42',
+        direction: 'eth-to-xlm',
+        amount: '1',
+        fromToken: 'ETH',
+        toToken: 'XLM',
+        estimatedAmount: '1',
+        status: 'pending',
+        ethTxHash: '0xinvalid',
+        stellarTxHash,
+      });
+
+      expect(receipt.lockTx).toBeNull();
+      expect(receipt.claimTx).toMatchObject({
+        hash: stellarTxHash,
+        label: 'Stellar Expert',
+        url: `https://stellar.expert/explorer/testnet/tx/${stellarTxHash}`,
+      });
+      expect(receipt.orderId).toBe('42');
+    });
   });
 
   test('parses v2 HTLCEscrow event successfully', () => {

@@ -7,6 +7,7 @@ import { listenerLastBlock } from "../metrics.js";
 import { OrderEventApplier, type BridgeOrderEvent } from "./order-events.js";
 import type { ChainEventProcessor, SettlementEvent } from "../services/chain-events.js";
 import { createBoundedFetch } from "../rpc-response-limit.js";
+import { ListenerProgress } from "./listener-progress.js";
 
 const ORDER_CREATED = parseAbiItem(
   "event OrderCreated(uint256 indexed orderId, address indexed sender, address indexed beneficiary, address token, uint256 amount, uint256 safetyDeposit, bytes32 hashlock, uint64 timelock)"
@@ -25,6 +26,7 @@ export class EthereumListener {
   private readonly orders: OrderService;
   private readonly events?: ChainEventProcessor;
   private unwatchers: Array<() => void> = [];
+  private readonly progress = new ListenerProgress("ethereum");
 
   constructor(
     private readonly cfg: CoordinatorConfig,
@@ -53,6 +55,7 @@ export class EthereumListener {
   /** Log the block we are following and hand the event to the applier. */
   private async handle(blockNumber: number, event: BridgeOrderEvent): Promise<void> {
     listenerLastBlock.set({ chain: "ethereum" }, blockNumber);
+    this.progress.observeHead(blockNumber);
     const outcome = await this.applier.apply(event);
     this.applier.logOutcome(event, outcome);
   }
@@ -68,10 +71,13 @@ export class EthereumListener {
     if (this.events) {
       const saved = await this.events.resume("ethereum", this.networkId);
       const head = await this.client.getBlockNumber();
+      this.progress.observeHead(Number(head));
       if (saved) {
+        this.progress.resume(saved.position);
         await this.catchUp(address, BigInt(saved.position), head);
       } else {
         await this.events.advance("ethereum", this.networkId, Number(head));
+        this.progress.checkpoint(Number(head));
       }
     }
 
@@ -120,7 +126,10 @@ export class EthereumListener {
                   preimage: log.args.preimage ?? null
                 });
               } catch (err) {
-                this.log.warn({ err, orderId: log.args.orderId?.toString() }, "could not record claim");
+                this.log.warn(
+                  { err, orderId: log.args.orderId?.toString() },
+                  "could not record claim"
+                );
               }
             }
           })();
@@ -145,7 +154,10 @@ export class EthereumListener {
                   orderId: log.args.orderId?.toString() ?? null
                 });
               } catch (err) {
-                this.log.warn({ err, orderId: log.args.orderId?.toString() }, "could not record refund");
+                this.log.warn(
+                  { err, orderId: log.args.orderId?.toString() },
+                  "could not record refund"
+                );
               }
             }
           })();
@@ -186,6 +198,7 @@ export class EthereumListener {
     if (!this.events) return;
     try {
       await this.events.processBatch(this.networkId, "ethereum", [ev], ev.position);
+      this.progress.checkpoint(ev.position);
     } catch (err) {
       // The cursor stays behind this event, so it is redelivered on restart.
       this.log.error({ err, txHash: ev.txHash }, "could not apply settlement event");
@@ -196,9 +209,24 @@ export class EthereumListener {
     if (!this.events || from > to) return;
     this.log.info({ from: from.toString(), to: to.toString() }, "resuming from saved cursor");
     const [created, claimed, refunded] = await Promise.all([
-      this.client.getLogs({ address, event: ORDER_CREATED, fromBlock: from, toBlock: to }),
-      this.client.getLogs({ address, event: ORDER_CLAIMED, fromBlock: from, toBlock: to }),
-      this.client.getLogs({ address, event: ORDER_REFUNDED, fromBlock: from, toBlock: to })
+      this.client.getLogs({
+        address,
+        event: ORDER_CREATED,
+        fromBlock: from,
+        toBlock: to
+      }),
+      this.client.getLogs({
+        address,
+        event: ORDER_CLAIMED,
+        fromBlock: from,
+        toBlock: to
+      }),
+      this.client.getLogs({
+        address,
+        event: ORDER_REFUNDED,
+        fromBlock: from,
+        toBlock: to
+      })
     ]);
     for (const log of created) await this.handleCreated(log);
     await this.events.processBatch(
@@ -210,6 +238,7 @@ export class EthereumListener {
       ],
       Number(to)
     );
+    this.progress.checkpoint(Number(to));
   }
 
   stop(): void {

@@ -24,3 +24,4 @@ export {
 export * from "./rpc-response-limit.js";
 export * from "./soroban-listener-rpc.js";
 export * from "./rpc-response.js";
+export * from "./transfer-history/index.js";
