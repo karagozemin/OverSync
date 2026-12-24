@@ -30,6 +30,23 @@ import {
 import { isOrderStale, checkOrderFreshness } from '../lib/orderFreshness';
 import RefundDialog from '../features/refund/RefundDialog';
 import type { Address } from 'viem';
+import TransferReviewPanel from './TransferReviewPanel';
+import {
+  acceptQuote,
+  cancelReview,
+  confirmReview,
+  initialReviewState,
+  receiveQuote,
+  startReview,
+  submissionFailed,
+  submissionSucceeded,
+  submissionUnconfirmed,
+  dismissUnconfirmed,
+  isWalletRejection,
+  type PendingTransaction,
+  syncDraft,
+  type TransferDraft,
+} from '../lib/transferReview';
 
 
 // Web3 imports for contract interaction
@@ -505,6 +522,68 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     setAmount('');
   };
 
+  // ---- Explicit review step (issue #563) ----
+  // Editing, review and submission are separate states. The review is a
+  // snapshot: changing the account, route or amount drops it, and a repeated
+  // click on Confirm cannot start a second submission.
+  const currentDraft: TransferDraft = {
+    route: direction,
+    amount,
+    ethAddress: ethAddress ?? null,
+    stellarAddress: stellarAddress ?? null,
+  };
+  const [review, setReview] = useState(() => initialReviewState(currentDraft));
+  const [awaitingSettle, setAwaitingSettle] = useState(false);
+  const orderCreatedRef = useRef(orderCreated);
+  orderCreatedRef.current = orderCreated;
+  // Set as soon as a transaction may have reached the network, and cleared only
+  // when it is known to have moved no funds.
+  const broadcastRef = useRef<PendingTransaction | null>(null);
+  const walletRejectedRef = useRef(false);
+
+  useEffect(() => {
+    setReview((prev) => syncDraft(prev, { route: direction, amount, ethAddress: ethAddress ?? null, stellarAddress: stellarAddress ?? null }));
+  }, [direction, amount, ethAddress, stellarAddress]);
+
+  // A quote that changes while the review is open must be accepted again.
+  useEffect(() => {
+    setReview((prev) => receiveQuote(prev, { reviewId: prev.reviewId, estimatedAmount }));
+  }, [estimatedAmount]);
+
+  // The submission has ended: leave the review on success, or return to it with
+  // the same values when the order was not created (wallet rejection or error).
+  useEffect(() => {
+    if (!awaitingSettle || isSubmitting) return;
+    setAwaitingSettle(false);
+    const pendingTx = broadcastRef.current;
+    const rejected = walletRejectedRef.current;
+    setReview((prev) => {
+      if (orderCreatedRef.current) return submissionSucceeded(prev);
+      if (pendingTx) return submissionUnconfirmed(prev, pendingTx);
+      return submissionFailed(
+        prev,
+        rejected
+          ? 'You rejected the request in your wallet. You can confirm again or go back.'
+          : 'The transfer was not sent. You can confirm again or go back.'
+      );
+    });
+  }, [awaitingSettle, isSubmitting]);
+
+  const handleFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const valid = Boolean(amount && ethAddress && stellarAddress && !actionsDisabled);
+    setReview((prev) => startReview(prev, { valid, estimatedAmount }));
+  };
+
+  const handleConfirmReview = () => {
+    const result = confirmReview(review);
+    if (!result.started) return;
+    setReview(result.state);
+    broadcastRef.current = null;
+    walletRejectedRef.current = false;
+    void handleSubmit({ preventDefault() {} } as React.FormEvent).finally(() => setAwaitingSettle(true));
+  };
+
   // Form gönderimi - RELAYER API ÜZERİNDEN
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -783,6 +862,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
             }],
           });
           
+          broadcastRef.current = { chain: 'ethereum', hash: txHash };
+
           // ALWAYS log transaction details (production too)
           console.log('✅ ETH Transaction Sent!');
           console.log('📋 TX Hash:', txHash);
@@ -865,6 +946,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           console.log('📋 Transaction status:', receipt.status, isSuccess ? '✅ SUCCESS' : '❌ FAILED');
           
           if (!isSuccess) {
+            // Reverted: no funds moved, so a retry is safe.
+            broadcastRef.current = null;
             throw new Error('Transaction failed on blockchain');
           }
           
@@ -1010,9 +1093,16 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
         } catch (txError: any) {
           console.error('❌ Approval transaction failed:', txError);
           
+          walletRejectedRef.current = isWalletRejection(txError);
+          setIsSubmitting(false);
+
+          if (broadcastRef.current) {
+            setStatusMessage('Confirmation pending');
+            return;
+          }
+
           // Update status to failed
           setStatusMessage('Failed ❌');
-          setIsSubmitting(false);
           
           console.error('🔍 Full error details:', {
             code: txError.code,
@@ -1091,6 +1181,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           
           // Submit signed transaction to Stellar network
           const signedTx = TransactionBuilder.fromXDR(signedXdr, stellarNetworkPassphrase);
+          // The hash is known before sending, so a timeout can still show it.
+          broadcastRef.current = { chain: 'stellar', hash: signedTx.hash().toString('hex') };
           const submitResult = await stellarServer.submitTransaction(signedTx);
           
           // ALWAYS log transaction details (production too)
@@ -1233,6 +1325,15 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
         } catch (stellarError: any) {
           console.error('❌ Stellar transaction failed:', stellarError);
+          walletRejectedRef.current = isWalletRejection(stellarError);
+          // Horizon answers 400 when the transaction was not applied.
+          if (stellarError.response?.status === 400) {
+            broadcastRef.current = null;
+          }
+          if (broadcastRef.current) {
+            setStatusMessage('Confirmation pending');
+            return;
+          }
           
           // Handle Freighter errors
           if (stellarError.message?.includes('User declined')) {
@@ -1443,7 +1544,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           </div>
         </div>
       ) : (
-        <form onSubmit={handleSubmit} className="space-y-3">
+        <form onSubmit={handleFormSubmit} className="space-y-3">
           {isWalletNetworkMismatch && networkState && (
             <div className="mb-3">
               <NetworkMismatchBanner networkState={networkState} />
@@ -1668,9 +1769,30 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
             </div>
           )}
           
-          {/* Submit Button */}
+          {review.phase !== 'editing' && (
+            <TransferReviewPanel
+              state={review}
+              onConfirm={handleConfirmReview}
+              onBack={() => setReview((prev) => cancelReview(prev))}
+              onAcceptQuote={() => setReview((prev) => acceptQuote(prev))}
+              onDismiss={() => {
+                // Clear the amount so that sending again is a deliberate new entry.
+                setAmount('');
+                setStatusMessage('');
+                setReview((prev) => dismissUnconfirmed(prev));
+              }}
+              pendingTxUrl={
+                review.pendingTx
+                  ? `${networkInfo[review.pendingTx.chain].explorerUrl}/tx/${review.pendingTx.hash}`
+                  : undefined
+              }
+            />
+          )}
+
+          {/* Opens the review step; the transfer is only sent from Confirm. */}
           <button
             type="submit"
+            hidden={review.phase !== 'editing'}
             disabled={isSubmitting || !amount || !walletsConnected || actionsDisabled || quoteExpired}
             className={`button-hover-scale w-full rounded-full py-3.5 font-semibold transition-all ${
               walletsConnected && !isBlocked

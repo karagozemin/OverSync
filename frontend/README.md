@@ -105,3 +105,51 @@ status updates after the refresh. A second row is not added.
 pnpm --filter @oversync/frontend exec vitest run \
   src/components/TransactionHistory.reconnect.test.tsx
 ```
+
+## Transfer review
+
+Pressing **Bridge** no longer sends anything. It opens a review of the transfer
+(route, amount, estimate and both accounts), and the wallet is only asked to
+sign after **Confirm and sign**. The logic is a pure state machine in
+[`src/lib/transferReview.ts`](src/lib/transferReview.ts); the panel is
+[`src/components/TransferReviewPanel.tsx`](src/components/TransferReviewPanel.tsx).
+
+States: `editing` -> `reviewing` -> `submitting`, plus `unconfirmed`.
+
+- **Invalidation.** The review is a snapshot of the draft. Changing the
+  account, route or amount while reviewing returns to `editing`.
+- **Late quotes.** A quote carries the id of the review it was requested for;
+  a response for a replaced review is ignored. If a live quote differs from the
+  one on screen, **Confirm** is replaced by **Accept new estimate**.
+- **Duplicate clicks.** `confirmReview` reports `started: true` exactly once per
+  review, so a double click cannot submit twice.
+- **Cancellation and rejection.** **Back**, a wallet rejection and a failed
+  submission keep every value the user typed. A rejection returns to the same
+  review so it can be retried.
+- **Unknown result.** If a transaction was sent but neither success nor
+  failure is known, the review shows its hash and offers no second confirm.
+
+Reproducible example (the same calls the tests make):
+
+```ts
+import { initialReviewState, startReview, syncDraft, confirmReview } from './src/lib/transferReview';
+
+const draft = { route: 'eth_to_xlm', amount: '1.5', ethAddress: '0xabc', stellarAddress: 'GAAA' } as const;
+
+let s = startReview(initialReviewState(draft), { valid: true, estimatedAmount: '4000' });
+s.phase;                                   // 'reviewing'
+
+const first = confirmReview(s);
+const second = confirmReview(first.state);
+[first.started, second.started];           // [true, false]
+
+s = startReview(initialReviewState(draft), { valid: true, estimatedAmount: '4000' });
+s = syncDraft(s, { ...draft, amount: '2' });
+[s.phase, s.invalidated];                  // ['editing', 'amount']
+```
+
+Run the tests:
+
+```bash
+pnpm --filter @oversync/frontend exec vitest run src/lib/transferReview.test.ts src/components/TransferReviewPanel.test.tsx
+```
