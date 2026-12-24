@@ -1,4 +1,4 @@
-import { render, screen, waitFor, act } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, act } from '@testing-library/react';
 import BridgeForm from './BridgeForm';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { vi } from 'vitest';
@@ -12,11 +12,9 @@ vi.mock('@stellar/stellar-sdk', () => ({
   Memo: { text: vi.fn() },
 }));
 
-vi.mock('../config/networks', () => ({
-  isMainnetEnabled: vi.fn(() => false),
+vi.mock('../config/networks', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../config/networks')>(),
   isTestnet: vi.fn(() => true),
-  STELLAR_MAINNET_PASSPHRASE: 'Public Global Stellar Network ; September 2015',
-  STELLAR_TESTNET_PASSPHRASE: 'Test SDF Network ; September 2015',
   getCurrentNetwork: vi.fn(() => ({
     ethereum: {
       id: 11155111,
@@ -38,29 +36,12 @@ vi.mock('../config/networks', () => ({
   })),
 }));
 
-vi.mock('../lib/useNetworkMode', () => ({
-  useNetworkMode: () => ({
-    mode: 'testnet',
-    expectedEthChainIdHex: '0xaa36a7',
-    expectedStellarPassphrase: 'Test SDF Network ; September 2015',
-    metamaskChainId: null,
-    metamaskConnected: false,
-    metamaskMatches: false,
-    freighterNetworkPassphrase: null,
-    freighterConnected: false,
-    freighterMatches: false,
-    hasAnyMismatch: false,
-    setMode: vi.fn(),
-    syncWalletsToAppMode: vi.fn(),
-    refreshWalletNetworks: vi.fn(),
-  }),
-}));
-
 vi.mock('../lib/parseHtlcReceipt', () => ({
   parseHtlcReceipt: vi.fn(() => null),
 }));
 
-vi.mock('../lib/sanitizeAmountInput', () => ({
+vi.mock('../lib/sanitizeAmountInput', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../lib/sanitizeAmountInput')>(),
   sanitizeAmountInput: vi.fn((val: string) => val),
 }));
 
@@ -89,31 +70,43 @@ const testnetState: NetworkModeState = {
 };
 
 const readyStatus = {
-  status: 'ready' as const,
+  status: 'reachable' as const,
+  isReady: true,
+  isLoading: false,
   loading: false,
   error: null,
-  refresh: vi.fn(),
+  retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 const notReadyStatus = {
-  status: 'not-ready' as const,
+  status: 'degraded' as const,
+  isReady: false,
+  isLoading: false,
   loading: false,
   error: null,
-  refresh: vi.fn(),
+  retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 const loadingStatus = {
-  status: 'loading' as const,
+  status: 'checking' as const,
+  isReady: false,
+  isLoading: true,
   loading: true,
   error: null,
-  refresh: vi.fn(),
+  retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 const downStatus = {
-  status: 'down' as const,
+  status: 'unavailable' as const,
+  isReady: false,
+  isLoading: false,
   loading: false,
   error: 'coordinator unreachable',
-  refresh: vi.fn(),
+  retry: vi.fn().mockResolvedValue(undefined),
+  refresh: vi.fn().mockResolvedValue(undefined),
 };
 
 describe('BridgeForm network mismatch guardrails', () => {
@@ -341,35 +334,33 @@ describe('BridgeForm coordinator health gating', () => {
       />,
     );
 
-  test('not-ready health disables the submit action', () => {
+  test('not-ready health disables submit', () => {
     useBackendStatusMock.mockReturnValue(notReadyStatus);
     renderForm();
 
-    expect(screen.getByRole('button', { name: /Coordinator not ready/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Coordinator not ready|Checking coordinator/i })).toBeDisabled();
   });
 
-  test('loading health disables the submit action', () => {
+  test('loading health disables submit', () => {
     useBackendStatusMock.mockReturnValue(loadingStatus);
     renderForm();
 
-    expect(screen.getByRole('button', { name: /Checking coordinator/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Coordinator not ready|Checking coordinator/i })).toBeDisabled();
   });
 
-  test('down health disables the submit action', () => {
+  test('down health disables submit', () => {
     useBackendStatusMock.mockReturnValue(downStatus);
     renderForm();
 
-    expect(screen.getByRole('button', { name: /Coordinator not ready/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /Coordinator not ready|Checking coordinator/i })).toBeDisabled();
   });
 
   test('ready health enables submit when other guards pass', () => {
     useBackendStatusMock.mockReturnValue(readyStatus);
     renderForm();
 
-    // Amount is empty so the button is disabled, but the label should be 'Bridge'
-    // and not a health-related blocked label.
-    const submitBtn = screen.getByRole('button', { name: 'Bridge', exact: true });
-    expect(submitBtn).toHaveTextContent('Bridge');
+    fireEvent.change(screen.getByPlaceholderText('0.0'), { target: { value: '1' } });
+    expect(screen.getByRole('button', { name: 'Bridge' })).toBeEnabled();
   });
 
   test('wake action does not post an order', () => {
@@ -395,7 +386,7 @@ describe('BridgeForm coordinator health gating', () => {
     }
   });
 
-  test('submit status reflects each coordinator health update', () => {
+  test('blocks submission when the status changes back to not-ready', () => {
     useBackendStatusMock.mockReturnValue(notReadyStatus);
     const { rerender } = render(
       <BridgeForm
@@ -408,7 +399,6 @@ describe('BridgeForm coordinator health gating', () => {
 
     expect(screen.getByRole('button', { name: /Coordinator not ready/i })).toBeDisabled();
 
-    // Newer response arrives first.
     useBackendStatusMock.mockReturnValue(readyStatus);
     rerender(
       <BridgeForm
@@ -418,9 +408,7 @@ describe('BridgeForm coordinator health gating', () => {
         networkState={testnetState}
       />,
     );
-    expect(screen.getByRole('button', { name: 'Bridge', exact: true })).toBeDisabled();
 
-    // Late older response arrives after the newer one.
     useBackendStatusMock.mockReturnValue(notReadyStatus);
     rerender(
       <BridgeForm

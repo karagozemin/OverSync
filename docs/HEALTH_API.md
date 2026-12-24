@@ -76,3 +76,79 @@ To enforce absolute data privacy and prevent operational infrastructure leaks, t
   }
 }
 ```
+
+---
+
+## Client-side health state (frontend)
+
+The status banner is driven by a timed state machine in
+[`frontend/src/lib/backendHealth.ts`](../frontend/src/lib/backendHealth.ts) and
+[`frontend/src/lib/useBackendStatus.ts`](../frontend/src/lib/useBackendStatus.ts).
+The coordinator health endpoint itself is unchanged; this layer only decides
+how to describe the observations.
+
+### Thresholds
+
+| Option | Default | Meaning |
+| :----- | ------: | :------ |
+| `slowResponseMs` | `2500` | A successful response at or above this latency is reported as **slow**, not as an outage. |
+| `failureThreshold` | `2` | Consecutive failed probes required before the banner says **unavailable**. A single failure after a healthy probe stays **degraded** and keeps transactions unblocked. |
+| `recoveryThreshold` | `2` | Consecutive successful probes required before an outage is cleared. |
+| `probeCooldownMs` | `5000` | Minimum spacing between manual **Retry** probes. The button shows the remaining cooldown. |
+
+The hook also:
+
+- refreshes the displayed observation age every second without making a request;
+- aborts a probe that is superseded by a manual probe, an `online`/`offline`
+  transition, or unmount;
+- marks the browser offline immediately, then re-probes when it comes back;
+- never calls an order or transfer route from a health probe;
+- keeps the last few raw check outcomes per network for the **Details** view, and
+  starts over when the app network changes.
+
+### Reproducible example
+
+Run the pure state machine directly:
+
+```bash
+cd frontend
+cat > health-example.ts <<'EOF'
+import { applyHealthObservation, createBackendHealthState } from "./src/lib/backendHealth.ts";
+
+const thresholds = {
+  slowResponseMs: 1000,
+  failureThreshold: 2,
+  recoveryThreshold: 2,
+  probeCooldownMs: 5000,
+};
+
+let state = createBackendHealthState();
+for (const observation of [
+  { kind: "success", at: 0, latencyMs: 100 },
+  { kind: "failure", at: 1000 },
+  { kind: "failure", at: 2000 },
+  { kind: "success", at: 3000, latencyMs: 100 },
+  { kind: "success", at: 4000, latencyMs: 100 },
+] as const) {
+  state = applyHealthObservation(state, observation, thresholds);
+  console.log(observation.kind, "->", state.status, state.readiness, "|", state.message);
+}
+EOF
+node --experimental-strip-types health-example.ts
+rm health-example.ts
+```
+
+Expected output:
+
+```text
+success -> reachable ready | null
+failure -> degraded ready | Health probe failed (1/2)
+failure -> unavailable down | Coordinator is unavailable
+success -> unavailable down | Recovering (1/2 successful checks)
+success -> reachable ready | null
+```
+
+The same transitions are asserted in
+[`frontend/src/lib/backendHealth.test.ts`](../frontend/src/lib/backendHealth.test.ts)
+and the timer, cooldown, cancellation, and cleanup behaviour in
+[`frontend/src/lib/useBackendStatus.test.ts`](../frontend/src/lib/useBackendStatus.test.ts).

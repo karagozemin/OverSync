@@ -1,38 +1,61 @@
 import { render, screen } from '@testing-library/react';
-import { describe, it, expect } from 'vitest';
-import OrderStaleBanner from './OrderStaleBanner';
+import userEvent from '@testing-library/user-event';
+import { describe, it, expect, vi } from 'vitest';
+import OrderRecoveryBanner from './OrderRecoveryBanner';
 
-describe('OrderStaleBanner', () => {
-  it('does not render when order is fresh', () => {
+describe('OrderRecoveryBanner', () => {
+  it('does not render when order is fresh and there is no error', () => {
     const { container } = render(
-      <OrderStaleBanner freshness={{ label: 'fresh', hint: '' }} />,
+      <OrderRecoveryBanner isStale={false} freshnessError={null} />
     );
     expect(container.firstChild).toBeNull();
   });
 
-  it('renders the current freshness hint for a stale order', () => {
-    render(
-      <OrderStaleBanner
-        freshness={{
-          label: 'stale',
-          hint: 'Taking longer than expected. Check back soon or refresh to get the latest status.',
-        }}
-      />,
-    );
+  it('renders stale warning when isStale is true', () => {
+    render(<OrderRecoveryBanner isStale={true} freshnessError={null} />);
 
-    expect(screen.getByRole('status')).toHaveTextContent(/Taking longer than expected/);
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByText(/Order is stale or expired/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Claim and refund actions are disabled/i)
+    ).toBeInTheDocument();
   });
 
-  it('renders the refund guidance when the timelock has expired', () => {
+  it('renders error banner with retry button when freshnessError is provided', async () => {
+    const onRetry = vi.fn();
+
     render(
-      <OrderStaleBanner
-        freshness={{
-          label: 'refund-eligible',
-          hint: 'Timelock expired. You can request a refund now.',
-        }}
-      />,
+      <OrderRecoveryBanner
+        isStale={false}
+        freshnessError="Network request timed out"
+        onRetry={onRetry}
+      />
     );
 
-    expect(screen.getByRole('status')).toHaveTextContent(/You can request a refund now/);
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    expect(screen.getByText(/Could not verify order freshness/i)).toBeInTheDocument();
+    expect(screen.getByText(/Network request timed out/i)).toBeInTheDocument();
+    expect(screen.getByText(/The restored order is still displayed/i)).toBeInTheDocument();
+
+    const retryButton = screen.getByRole('button', { name: /Retry freshness/i });
+    expect(retryButton).toBeInTheDocument();
+    expect(retryButton).toBeEnabled();
+
+    await userEvent.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables retry button when isRetrying is true', () => {
+    render(
+      <OrderRecoveryBanner
+        isStale={false}
+        freshnessError="Error"
+        onRetry={vi.fn()}
+        isRetrying={true}
+      />
+    );
+
+    const retryButton = screen.getByRole('button', { name: /Retrying.../i });
+    expect(retryButton).toBeDisabled();
   });
 });

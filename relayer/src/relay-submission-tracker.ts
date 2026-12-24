@@ -1136,6 +1136,21 @@ export class RelaySubmissionTracker {
     return true;
   }
 
+  /** Mark a hash as confirmed by an independent recovery check. */
+  markSucceeded(actionOrKey: RelayAction | string, result: unknown): boolean {
+    const key = typeof actionOrKey === 'string' ? actionOrKey : computeSubmissionKey(actionOrKey);
+    const record = this.records.get(key);
+    if (!record) return false;
+    record.status = 'succeeded';
+    record.result = result;
+    record.completedAt = this.cfg.now();
+    delete record.lastError;
+    this.inflight.delete(key);
+    this.persist();
+    this.emit('success', record);
+    return true;
+  }
+
   /** Clear all tracked state and the store. Primarily for tests. */
   reset(): void {
     this.records.clear();

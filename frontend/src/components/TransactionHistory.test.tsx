@@ -38,21 +38,19 @@ function toAtomic(amount: string, decimals: number): string {
 
 /** Coordinator-shaped payload: raw amounts in atomic units. */
 function toCoordinatorOrder(order: FixtureOrder) {
-  const sequence = Number(order.id.slice(-2));
-  const hash = (value: number) => `0x${value.toString(16).padStart(64, '0')}`;
   return {
     id: order.id,
     direction: 'eth_to_xlm',
     status: 'completed',
-    hashlock: hash(sequence),
+    hashlock: '0x' + 'a'.repeat(64),
     src: {
       chain: 'ethereum',
       address: ETH_ADDRESS,
       asset: 'native',
       amount: toAtomic(order.amount, ETH_DECIMALS),
       safetyDeposit: '10',
-      orderId: hash(sequence + 100),
-      lockTx: hash(sequence + 200),
+      orderId: '0x' + 'b'.repeat(64),
+      lockTx: '0x' + 'c'.repeat(64),
       lockBlock: 1,
       timelock: 1_800_000_000,
     },
@@ -61,7 +59,7 @@ function toCoordinatorOrder(order: FixtureOrder) {
       address: STELLAR_ADDRESS,
       asset: 'native',
       amount: toAtomic(order.amount, XLM_DECIMALS),
-      orderId: hash(sequence + 300),
+      orderId: '0x' + 'd'.repeat(64),
       lockTx: null,
       lockBlock: null,
       timelock: 1_700_000_000,

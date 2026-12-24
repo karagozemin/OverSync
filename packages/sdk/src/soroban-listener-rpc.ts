@@ -74,7 +74,8 @@ export function createSorobanRpcClient(
     if (payload && typeof payload === 'object' && 'error' in payload) {
       const error = (payload as { error?: { code?: number; message?: string } }).error;
       const code = typeof error?.code === 'number' ? ` (${error.code})` : '';
-      throw new Error(`Soroban RPC ${method} failed${code}`);
+      const message = typeof error?.message === 'string' && error.message ? `: ${error.message}` : '';
+      throw new Error(`Soroban RPC ${method} failed${code}${message}`);
     }
 
     return (payload as { result?: unknown } | null)?.result;

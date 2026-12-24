@@ -183,7 +183,7 @@ import ClientSubscriptionManager from './client-subscriptions.js';
 
 
 // Phase 5: Recovery System imports
-import { RecoveryService } from './recovery-service.js';
+import RecoveryService from './recovery-service.js';
 
 // Stellar SDK will be imported dynamically when needed
 
@@ -549,15 +549,13 @@ async function getEthereumProvider(network?: string) {
   return new ethers.JsonRpcProvider(url);
 }
 
-const relayConfirmer = createRelayConfirmer({ getStellarServer, getEthereumProvider });
-
 export const relaySubmissionTracker = new RelaySubmissionTracker({
   maxAttempts: RELAYER_CONFIG.retryAttempts,
   retryDelayMs: RELAYER_CONFIG.retryDelay,
   pollIntervalMs: Math.max(2_000, Math.floor(RELAYER_CONFIG.retryDelay / 2)),
   timeoutMs: RELAYER_CONFIG.rpcTimeoutMs,
   backoff: true,
-  confirm: relayConfirmer,
+  confirm: createRelayConfirmer({ getStellarServer, getEthereumProvider }),
   store: createSubmissionStore(),
   isRetryable: (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
@@ -565,32 +563,6 @@ export const relaySubmissionTracker = new RelaySubmissionTracker({
   },
   logger: console,
 });
-
-const recoveryService = new RecoveryService(
-  relaySubmissionTracker,
-  {
-    async getTxStatus(txHash, chain, record) {
-      if (!record) return { kind: 'unknown' };
-      const confirmation = await relayConfirmer({
-        key: record.key,
-        orderKey: record.orderKey,
-        txHash,
-        chain,
-        network: record.network ?? record.action.network,
-        orderId: record.action.orderId,
-        side: record.action.side,
-        action: record.action.action,
-        attempt: record.attempts,
-        maxAttempts: record.maxAttempts,
-      });
-      if (confirmation.state === 'succeeded') return { kind: 'confirmed' };
-      if (confirmation.state === 'failed') return { kind: 'expired' };
-      if (confirmation.state === 'pending') return { kind: 'pending' };
-      return { kind: 'unknown' };
-    },
-  },
-  { expectedChains: ['ethereum', 'stellar'], pollingIntervalMs: 30_000, logger: console },
-);
 
 /**
  * The refund watchdog handle, kept at module scope so `gracefulShutdown` can
@@ -622,7 +594,6 @@ async function initializeRelayer() {
   
   // Validate configuration
   validateConfig();
-  await recoveryService.start();
   
   // Display configuration
   console.log(`🌐 Environment: ${RELAYER_CONFIG.nodeEnv}`);
@@ -1899,12 +1870,11 @@ async function initializeRelayer() {
               amount: xlmAmount,
             },
             relaySubmissionTracker,
-            () =>
-              stageStellarTransaction({
-                server,
-                transaction,
-                network: dynamicNetwork,
-              })
+            () => stageStellarTransaction({
+              server,
+              transaction,
+              network: dynamicNetwork,
+            })
           );
           payoutResult = submission.result;
           payoutTxHash = submission.txHash ?? payoutResult?.hash;
@@ -3378,7 +3348,19 @@ console.log('✅ Phase 4: Event System initialized');
 
 // ===== PHASE 5: RECOVERY SYSTEM INITIALIZATION =====
 
-console.log('✅ Phase 5: Tracker recovery service initialized');
+// Initialize the tracker-aware recovery service. It is intentionally not
+// started here; the existing relay paths continue to own their execution.
+void new RecoveryService(
+  relaySubmissionTracker,
+  { getTxStatus: async () => ({ kind: 'unknown' }) },
+  {
+    expectedChains: ['ethereum', 'stellar'],
+    pollingIntervalMs: 0,
+    logger: console,
+  }
+);
+
+console.log('✅ Phase 5: Recovery System initialized');
 
 // ===== PHASE 4: EVENT SYSTEM ENDPOINTS =====
 

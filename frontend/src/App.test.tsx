@@ -3,11 +3,10 @@ import { describe, test, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import App from './App';
 
-vi.mock('./config/networks', () => ({
+vi.mock('./config/networks', async (importOriginal) => ({
+  ...await importOriginal<typeof import('./config/networks')>(),
   isMainnetEnabled: vi.fn(() => false),
   isTestnet: vi.fn(() => true),
-  STELLAR_MAINNET_PASSPHRASE: 'Public Global Stellar Network ; September 2015',
-  STELLAR_TESTNET_PASSPHRASE: 'Test SDF Network ; September 2015',
   resolveNetworkMode: vi.fn((requested: string) => requested),
   getCurrentNetwork: vi.fn(() => ({
     ethereum: {

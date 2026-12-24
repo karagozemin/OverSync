@@ -1,6 +1,11 @@
 import { Router, type Request } from "express";
 import { z } from "zod";
-import type { OrderRow, OrderSnapshot } from "../../persistence/orders-repo.js";
+import {
+  DIRECTIONS,
+  isDirection,
+  type OrderRow,
+  type OrderSnapshot
+} from "../../persistence/orders-repo.js";
 import {
   announceSchema,
   isTransitionRejection,
@@ -20,6 +25,25 @@ export interface OrdersRouteOptions {
    * A cursor minted by a testnet coordinator is rejected on mainnet.
    */
   network?: "testnet" | "mainnet";
+  /** Age (seconds) after which history freshness is reported as stale. */
+  historyStaleAfterSeconds?: number;
+  /** Reference clock in unix seconds. Defaults to the current time. */
+  now?: () => number;
+}
+
+/** Default age before the newest observation is considered stale (5 minutes). */
+export const DEFAULT_HISTORY_STALE_AFTER_SECONDS = 300;
+
+export interface HistoryFreshness {
+  /** `unknown` when the address scope has no persisted observation yet. */
+  state: "fresh" | "stale" | "unknown";
+  /** Newest persisted `updated_at` for the address scope, unix seconds. */
+  observedAt: number | null;
+  /** Server reference time used to judge freshness, unix seconds. */
+  referenceTime: number;
+  /** Seconds since `observedAt`, clamped to 0 for future timestamps. */
+  ageSeconds: number | null;
+  staleAfterSeconds: number;
 }
 
 // Page-size contract is unchanged from the offset-based route this replaced;
@@ -42,6 +66,23 @@ function readHistoryAddress(query: Request["query"]): string {
     if (value) return value;
   }
   return "";
+}
+
+/**
+ * Parse an optional `from` / `to` query parameter. Each value is a
+ * non-negative integer count of Unix seconds. The range is half-open:
+ * `created_at >= from` and `created_at < to`.
+ */
+function parseRangeBound(raw: Request["query"][string]): { value?: number; error?: string } {
+  if (raw === undefined) return {};
+  if (typeof raw !== "string" || !/^\d+$/.test(raw.trim())) {
+    return { error: "from and to must be non-negative integer Unix seconds" };
+  }
+  const value = Number(raw.trim());
+  if (!Number.isSafeInteger(value)) {
+    return { error: "from and to must be non-negative integer Unix seconds" };
+  }
+  return { value };
 }
 
 function orderValidationResponse(err: OrderValidationError): { status: number; body: Record<string, unknown> } {
@@ -119,6 +160,9 @@ function serialiseOrder(order: OrderRow | null) {
 export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions = {}): Router {
   const router = Router();
   const network = options.network ?? defaultNetwork();
+  const staleAfterSeconds =
+    options.historyStaleAfterSeconds ?? DEFAULT_HISTORY_STALE_AFTER_SECONDS;
+  const now = options.now ?? (() => Math.floor(Date.now() / 1000));
 
   router.post("/orders/announce", async (req, res, next) => {
     try {
@@ -151,6 +195,13 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
 
   router.get("/orders/:id/transitions", async (req, res, next) => {
     const id = req.params.id;
+    if (req.query.network !== undefined && req.query.network !== network) {
+      res.status(400).json({
+        error: "network_mismatch",
+        message: `This coordinator serves ${network}, not ${String(req.query.network)}`
+      });
+      return;
+    }
     try {
       const order = await orders.get(id);
       if (!order) {
@@ -161,7 +212,36 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
       // Refused attempts are part of the audit trail but are reported
       // separately: they never changed the order status.
       const rejectedTransitions = await orders.getRejectedTransitions(id);
-      res.json({ transitions, rejectedTransitions });
+      res.json({ status: order.status, transitions, rejectedTransitions });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Read-only duration breakdown over applied transitions. Refused attempts
+  // are excluded and the response contains only public state/time fields.
+  router.get("/orders/:id/durations", async (req, res, next) => {
+    const id = req.params.id;
+    const rawReference = req.query.referenceTimestamp;
+    let referenceTimestamp = Math.floor(Date.now() / 1000);
+    if (rawReference !== undefined) {
+      const parsed = Number(rawReference);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        res.status(400).json({
+          error: "invalid_reference_timestamp",
+          message: "referenceTimestamp must be a non-negative integer Unix timestamp"
+        });
+        return;
+      }
+      referenceTimestamp = parsed;
+    }
+    try {
+      const durations = await orders.getDurations(id, referenceTimestamp);
+      if (!durations) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      res.json(durations);
     } catch (err) {
       next(err);
     }
@@ -218,6 +298,27 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
       return;
     }
 
+    // Date filter: `from` is inclusive, `to` is exclusive, both UTC seconds.
+    const fromParsed = parseRangeBound(req.query.from);
+    const toParsed = parseRangeBound(req.query.to);
+    if (fromParsed.error || toParsed.error) {
+      res.status(400).json({
+        error: "invalid_date_range",
+        message: fromParsed.error ?? toParsed.error
+      });
+      return;
+    }
+    const from = fromParsed.value;
+    const to = toParsed.value;
+    if (from !== undefined && to !== undefined && from > to) {
+      res.status(400).json({
+        error: "invalid_date_range",
+        message: "from must be less than or equal to to"
+      });
+      return;
+    }
+    const range = from !== undefined || to !== undefined ? { from, to } : undefined;
+
     const rawLimit = req.query.limit === undefined ? DEFAULT_LIMIT : Number(req.query.limit);
     if (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > MAX_LIMIT) {
       res.status(400).json({
@@ -228,29 +329,78 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     }
     const limit = rawLimit;
 
+    // Absent means "both directions". Anything else must be exactly one route
+    // value: a typo has to fail rather than quietly return unfiltered history.
+    const direction = req.query.direction;
+    if (direction !== undefined && !isDirection(direction)) {
+      res.status(400).json({
+        error: "invalid_direction",
+        message: `direction must be one of: ${DIRECTIONS.join(", ")}`
+      });
+      return;
+    }
+
     // The cursor is the only thing that decides where page N+1 starts. It is
     // validated against this request before it can reach the query layer, so a
-    // cursor from another user or another network is a hard error rather than
-    // a silently short page.
+    // cursor from another user, network or direction filter is a hard error
+    // rather than a silently short page.
     let before: Pick<HistoryCursor, "createdAt" | "publicId"> | undefined;
+    let snapshotId: number | undefined;
     const cursorParam = req.query.cursor;
     if (cursorParam !== undefined) {
-      const validation = validateHistoryCursor(cursorParam, { user: address, network });
+      const validation = validateHistoryCursor(cursorParam, { user: address, network, direction, from, to });
       if (!validation.ok) {
         res.status(400).json({ error: "invalid_cursor", reason: validation.reason, message: validation.message });
         return;
       }
       before = { createdAt: validation.cursor.createdAt, publicId: validation.cursor.publicId };
+      snapshotId = validation.cursor.snapshotId;
     }
 
     try {
       // Fetch one extra row to learn whether another page exists. Guessing from
       // `count === limit` would leave a "Load More" button pointing at an
       // empty page.
-      const rows = await orders.history(address, limit + 1, before);
+      const [historyPage, observedAt] = await Promise.all([
+        orders.historyPage(
+          address,
+          limit + 1,
+          before,
+          snapshotId,
+          cursorParam === undefined,
+          direction,
+          range
+        ),
+        // Scope-wide newest observation: not affected by `limit`, filters or cursor.
+        orders.getLatestObservation(address)
+      ]);
+      const rows = historyPage.rows;
+      const nextSnapshotId = cursorParam === undefined ? historyPage.snapshotId : snapshotId;
       const hasMore = rows.length > limit;
       const page = hasMore ? rows.slice(0, limit) : rows;
       const last = page[page.length - 1];
+
+      const referenceTime = now();
+      const freshness: HistoryFreshness =
+        observedAt === null
+          ? {
+              state: "unknown",
+              observedAt: null,
+              referenceTime,
+              ageSeconds: null,
+              staleAfterSeconds
+            }
+          : {
+              state:
+                Math.max(0, referenceTime - observedAt) > staleAfterSeconds
+                  ? "stale"
+                  : "fresh",
+              observedAt,
+              referenceTime,
+              // A future observation time is clock skew, not a negative age.
+              ageSeconds: Math.max(0, referenceTime - observedAt),
+              staleAfterSeconds
+            };
 
       const nextCursor =
         hasMore && last
@@ -258,13 +408,18 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
               createdAt: last.createdAt,
               publicId: last.publicId,
               user: address,
-              network
+              network,
+              direction,
+              ...(typeof nextSnapshotId === "number" ? { snapshotId: nextSnapshotId } : {}),
+              ...(from !== undefined ? { from } : {}),
+              ...(to !== undefined ? { to } : {})
             })
           : null;
 
       res.json({
         transactions: page.map((o) => serialiseOrder(o)).filter(Boolean),
-        pagination: { limit, count: page.length, hasMore, nextCursor }
+        pagination: { limit, count: page.length, hasMore, nextCursor },
+        freshness
       });
     } catch (err) {
       next(err);
@@ -273,6 +428,13 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
   // Parameterized routes come AFTER specific routes
 router.get("/orders/:id", async (req, res, next) => {
     const id = req.params.id;
+    if (req.query.network !== undefined && req.query.network !== network) {
+      res.status(400).json({
+        error: "network_mismatch",
+        message: `This coordinator serves ${network}, not ${String(req.query.network)}`
+      });
+      return;
+    }
     try {
       const order = await orders.get(id);
       if (!order) {

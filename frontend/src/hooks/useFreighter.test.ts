@@ -298,10 +298,7 @@ describe('useFreighter — Network Agreement & Refusal', () => {
 
       const { result } = renderHook(() => useFreighter());
 
-      let addr: string | null = null;
-      await act(async () => {
-        addr = await result.current.connect();
-      });
+      const addr = await act(() => result.current.connect());
 
       expect(addr).toBe(TEST_STELLAR_ADDRESS);
       expect(result.current.isConnected).toBe(true);

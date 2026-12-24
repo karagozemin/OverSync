@@ -34,7 +34,7 @@ describe("PR service image builds", () => {
       ["Build relayer image", "./relayer"],
     ]) {
       const step = buildStepBlock(job, stepName);
-      assert.match(step, new RegExp(`context:\\s*${context.replace(".", "\\.")}`));
+      assert.match(step, new RegExp(`context:\\s*${context.replaceAll(".", "\\.")}\\s*(?:\\r?\\n|$)`));
       assert.match(step, /push:\s*false/);
       assert.equal(step.includes("push: true"), false);
     }
