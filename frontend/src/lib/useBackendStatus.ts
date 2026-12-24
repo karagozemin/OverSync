@@ -1,3 +1,4 @@
+import { resolveApiBaseUrl } from './orderRecovery';
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   appendCheck,
@@ -15,7 +16,7 @@ export interface BackendStatusState {
   status: BackendStatus;
   lastChecked: Date | null;
   errorMessage: string | null;
-  retry: () => void;
+  retry: () => Promise<void>;
   /** The network the history below belongs to. */
   network: DiagnosticNetwork;
   /** Last few check outcomes for `network`, newest first. No URLs, addresses or raw errors. */
@@ -25,13 +26,9 @@ export interface BackendStatusState {
 const POLL_INTERVAL_MS = 60_000;
 const TIMEOUT_MS = 5_000;
 
-function getApiBase(): string {
-  return import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
-}
-
 /**
- * Polls the coordinator's `/health` and keeps a short, sanitized history of the
- * outcomes for the active network.
+ * Polls the coordinator's `/api/health` and keeps a short, sanitized history of
+ * the outcomes for the active network.
  *
  * Switching `network` clears the history, cancels the check in flight and
  * starts a fresh one. A response that arrives after the switch is ignored, so it
@@ -69,7 +66,7 @@ export function useBackendStatus(network: DiagnosticNetwork = 'testnet'): Backen
     setStatus('checking');
 
     try {
-      const res = await fetch(`${getApiBase()}/health`, { signal: controller.signal });
+      const res = await fetch(`${resolveApiBaseUrl()}/api/health`, { signal: controller.signal });
 
       if (isStale()) return;
 
