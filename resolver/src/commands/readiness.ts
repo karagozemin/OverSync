@@ -358,17 +358,18 @@ export async function assessReadiness(): Promise<ReadinessResult> {
   };
 }
 
-export interface ReadinessCommandOptions {
-  /** Print the raw `ReadinessResult` as JSON (for `readiness-compare`) instead of the text report. */
-  json?: boolean;
-}
-
-export async function readinessCommand(options: ReadinessCommandOptions = {}): Promise<number> {
+export async function readinessCommand(
+  options: { json?: boolean } = {}
+): Promise<number> {
   const result = await assessReadiness();
   if (options.json) {
-    console.log(JSON.stringify(result, null, 2));
+    console.log(JSON.stringify({
+      observedAt: new Date().toISOString(),
+      ...result
+    }));
     return result.ready ? 0 : 1;
   }
+
   const STATUS_ICON: Record<ReadinessStatus, string> = {
     ok: "[OK]",
     warn: "[WARN]",
