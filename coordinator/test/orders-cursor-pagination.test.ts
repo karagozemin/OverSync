@@ -15,7 +15,7 @@ import { createApp } from "../src/server/app.js";
 import { openDatabase, type Database } from "../src/persistence/db.js";
 import { OrdersRepository } from "../src/persistence/orders-repo.js";
 import { OrderService } from "../src/services/order-service.js";
-import { encodeHistoryCursor } from "../src/server/routes/cursor-utils.js";
+import { decodeHistoryCursor, encodeHistoryCursor } from "../src/server/routes/cursor-utils.js";
 import type { SecretService } from "../src/services/secret-service.js";
 import type { QuoteService } from "../src/services/quote-service.js";
 
@@ -149,6 +149,7 @@ describe("GET /api/orders/history — cursor pagination", () => {
     expect(ids(first)).toEqual([hex("6"), hex("5")]);
     expect(first.pagination).toMatchObject({ limit: 2, count: 2, hasMore: true });
     expect(first.pagination.nextCursor).toBeTruthy();
+    expect(decodeHistoryCursor(first.pagination.nextCursor)?.snapshotId).toBe(6);
   });
 
   it("does not hide an order that shares a second with the cursor row", async () => {
@@ -166,15 +167,31 @@ describe("GET /api/orders/history — cursor pagination", () => {
     expect(ids(second)).toEqual([hex("4"), hex("3")]);
   });
 
-  it("does not hide an existing order when a new one is inserted between pages", async () => {
+  it("continues legacy version-1 cursors without a snapshot boundary", async () => {
+    seedSixOrders();
+    const legacyCursor = encodeHistoryCursor({
+      createdAt: T,
+      publicId: hex("5"),
+      user: USER,
+      network: "testnet"
+    });
+
+    const page = await history({ address: USER, limit: "2", cursor: legacyCursor });
+
+    expect(ids(page)).toEqual([hex("4"), hex("3")]);
+    expect(decodeHistoryCursor(page.pagination.nextCursor!)?.snapshotId).toBeUndefined();
+  });
+
+  it("excludes same-second and newer orders inserted after the first page", async () => {
     seedSixOrders();
 
     const first = await history({ address: USER, limit: "2" });
     expect(ids(first)).toEqual([hex("6"), hex("5")]);
 
-    // A new order lands above the cursor. Keyset pagination is unaffected;
-    // OFFSET would slide the window and repeat hex("5").
+    // Both rows arrive after the initial snapshot. One sorts ahead of the
+    // first page; the other shares its second but sorts after the cursor.
     insertOrder(hex("7"), T + 1);
+    insertOrder(hex("0"), T);
 
     const second = await history({
       address: USER,
@@ -189,6 +206,25 @@ describe("GET /api/orders/history — cursor pagination", () => {
       cursor: second.pagination.nextCursor!
     });
     expect(ids(third)).toEqual([hex("2"), hex("1")]);
+    expect([...ids(second), ...ids(third)]).not.toContain(hex("0"));
+  });
+
+  it("allows deletions to leave an empty final page without another cursor", async () => {
+    seedSixOrders();
+    const first = await history({ address: USER, limit: "2" });
+
+    (db as any).exec(
+      `DELETE FROM orders WHERE public_id IN ('${hex("4")}', '${hex("3")}', '${hex("2")}', '${hex("1")}')`
+    );
+
+    const final = await history({
+      address: USER,
+      limit: "2",
+      cursor: first.pagination.nextCursor!
+    });
+
+    expect(final.transactions).toEqual([]);
+    expect(final.pagination).toMatchObject({ count: 0, hasMore: false, nextCursor: null });
   });
 
   it("reports no next cursor on the final page", async () => {
@@ -247,7 +283,8 @@ describe("GET /api/orders/history — invalid cursors", () => {
       createdAt: T,
       publicId: hex("5"),
       user: "0x" + "9".repeat(40),
-      network: "testnet"
+      network: "testnet",
+      snapshotId: 6
     });
 
     const res = await request(app)
@@ -265,7 +302,8 @@ describe("GET /api/orders/history — invalid cursors", () => {
       createdAt: T,
       publicId: hex("5"),
       user: USER,
-      network: "mainnet"
+      network: "mainnet",
+      snapshotId: 6
     });
 
     const res = await request(app)

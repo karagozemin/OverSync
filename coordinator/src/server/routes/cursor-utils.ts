@@ -11,7 +11,8 @@
  * window the way `OFFSET` does.
  */
 
-export const CURSOR_VERSION = 1;
+const LEGACY_CURSOR_VERSION = 1;
+export const CURSOR_VERSION = 2;
 
 /** `public_id` is 16 random bytes rendered as lowercase hex. */
 const PUBLIC_ID = /^[0-9a-f]{32}$/;
@@ -27,6 +28,8 @@ export interface HistoryCursor {
   user: string;
   /** The network this page of history belongs to. */
   network: string;
+  /** Highest matching database order id visible on the initial page. */
+  snapshotId?: number;
 }
 
 /** The request a cursor is being checked against. */
@@ -61,12 +64,14 @@ function normaliseNetwork(network: string): string {
  * frontend can drop it straight into a `URLSearchParams`.
  */
 export function encodeHistoryCursor(cursor: HistoryCursor): string {
+  const version = cursor.snapshotId === undefined ? LEGACY_CURSOR_VERSION : CURSOR_VERSION;
   const payload = {
-    v: CURSOR_VERSION,
+    v: version,
     c: Math.trunc(cursor.createdAt),
     p: cursor.publicId.toLowerCase(),
     u: normaliseUser(cursor.user),
-    n: normaliseNetwork(cursor.network)
+    n: normaliseNetwork(cursor.network),
+    ...(cursor.snapshotId === undefined ? {} : { s: cursor.snapshotId })
   };
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
@@ -86,13 +91,18 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
   }
   if (typeof parsed !== "object" || parsed === null) return null;
 
-  const { v, c, p, u, n } = parsed as Record<string, unknown>;
-  if (v !== CURSOR_VERSION) return null;
+  const { v, c, p, u, n, s } = parsed as Record<string, unknown>;
+  if (v !== LEGACY_CURSOR_VERSION && v !== CURSOR_VERSION) return null;
   if (typeof c !== "number" || !Number.isInteger(c) || c < 0) return null;
   if (typeof p !== "string" || !PUBLIC_ID.test(p)) return null;
   if (typeof u !== "string" || u.length === 0) return null;
   if (typeof n !== "string" || !NETWORK.test(n)) return null;
 
+  if (v === CURSOR_VERSION) {
+    if (typeof s !== "number" || !Number.isSafeInteger(s) || s < 1) return null;
+    return { createdAt: c, publicId: p, user: u, network: n, snapshotId: s };
+  }
+  if (s !== undefined) return null;
   return { createdAt: c, publicId: p, user: u, network: n };
 }
 

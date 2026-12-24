@@ -200,11 +200,11 @@ export class RecoveryService {
   }
 
   /**
-   * Examine every `in_flight` and `failed` tracker row and, for each one,
+   * Examine every `in_flight`, `pending`, and `failed` tracker row and, for each one,
    * query the RPC to decide what should happen next:
    *
-   * - **confirmed** → patch the record to `succeeded` via a no-op
-   *   re-submit so the duplicate gate prevents any second broadcast.
+   * - **confirmed** → mark the existing record `succeeded` without invoking
+   *   an executor or re-broadcasting.
    * - **expired/dropped** → `forget()` the record so the caller can
    *   re-submit under the same key without hitting the terminal-failure
    *   guard.  The replacement happens exactly once.
@@ -224,7 +224,9 @@ export class RecoveryService {
 
     const rows = this.tracker
       .list()
-      .filter((r) => r.status === 'in_flight' || r.status === 'failed');
+      .filter((r) =>
+        r.status === 'in_flight' || r.status === 'pending' || r.status === 'failed'
+      );
 
     if (rows.length === 0) return report;
 
@@ -282,7 +284,7 @@ export class RecoveryService {
 
   /**
    * Process a single tracker row:
-   *  - Extract the tx hash from `record.result` (stored as `{ hash: string }` or a bare string).
+   *  - Use `record.txHash`, falling back to `record.result` for older rows.
    *  - Query the RPC.
    *  - Act on the result.
    */
@@ -290,7 +292,7 @@ export class RecoveryService {
     record: SubmissionRecord,
     report: RecoveryReport
   ): Promise<void> {
-    const txHash = extractTxHash(record.result);
+    const txHash = record.txHash ?? extractTxHash(record.result);
 
     // If there is no tx hash yet (e.g. the record was created but the
     // executor never ran a single attempt), treat as unknown.
@@ -306,10 +308,8 @@ export class RecoveryService {
 
     switch (status.kind) {
       case 'confirmed': {
-        // The tx landed on-chain.  We patch the record to succeeded by
-        // calling submit() with a no-op executor that immediately resolves
-        // with the existing result.  Because the record is `in_flight` or
-        // `failed`, we first forget it so the tracker accepts the new call.
+        // The tx landed on-chain. Patch the existing record to succeeded
+        // without invoking an executor or re-broadcasting.
         //
         // Special case: if it is already `succeeded` somehow, do nothing.
         if (record.status === 'succeeded') {
@@ -319,13 +319,7 @@ export class RecoveryService {
         this.log(
           `recovery-service: row ${record.key} confirmed on-chain — patching to succeeded`
         );
-        // Forget the old record so submit() can create a fresh one.
-        this.tracker.forget(record.key);
-        // Re-submit with an executor that immediately resolves with the
-        // original result so the duplicate gate is armed.
-        await this.tracker.submit(record.action, () =>
-          Promise.resolve(record.result)
-        );
+        this.tracker.markSucceeded(record.key, record.result);
         report.alreadyConfirmed.push(record.key);
         break;
       }

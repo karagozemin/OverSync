@@ -3,6 +3,8 @@ import { Command } from "commander";
 import { runCommand } from "./commands/run.js";
 import { registerCommand, statusCommand, unregisterCommand } from "./commands/register.js";
 import { readinessCommand } from "./commands/readiness.js";
+import { readinessHistoryCommand } from "./commands/readiness-history.js";
+import { sourceOrderFixtureCommand } from "./commands/source-order-fixture.js";
 
 const program = new Command();
 
@@ -67,8 +69,33 @@ program
       "and detects the resolver's EVM/Stellar addresses without printing private keys. " +
       "Exits non-zero when required config is missing. No transactions are submitted."
   )
-  .action(async () => {
-    const code = await readinessCommand();
+  .option("--json", "Emit a timestamped JSON report")
+  .action(async (options: { json?: boolean }) => {
+    const code = await readinessCommand({ json: Boolean(options.json) });
+    process.exit(code);
+  });
+
+program
+  .command("readiness-history")
+  .description("Summarize bounded local readiness reports by network and check.")
+  .argument("<directory>", "Directory containing timestamped readiness JSON reports")
+  .option("--json", "Emit a JSON summary")
+  .action(async (directory: string, options: { json?: boolean }) => {
+    const code = await readinessHistoryCommand(directory, {
+      json: Boolean(options.json)
+    });
+    process.exit(code);
+  });
+
+program
+  .command("source-order")
+  .description("Reconstruct a normalized source order from a local tagged fixture.")
+  .argument("<fixture>", "Path to a JSON fixture")
+  .option("--json", "Emit a normalized JSON summary")
+  .action(async (fixture: string, options: { json?: boolean }) => {
+    const code = await sourceOrderFixtureCommand(fixture, {
+      json: Boolean(options.json)
+    });
     process.exit(code);
   });
 
