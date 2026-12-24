@@ -770,3 +770,58 @@ input[type=number] {
     flex: 1;
   }
 }
+
+/* ------------------------------------------------------------------------- */
+/* Printable public transfer receipt (issue #574)                            */
+/*                                                                           */
+/* Printing a receipt adds `receipt-print-mode` to <body> and               */
+/* `receipt-print-active` to the selected card. Every other page element is  */
+/* hidden, so the printout contains only that receipt.                       */
+/* ------------------------------------------------------------------------- */
+@media print {
+  @page {
+    margin: 12mm;
+  }
+
+  body.receipt-print-mode * {
+    visibility: hidden !important;
+  }
+
+  body.receipt-print-mode .receipt-print-root.receipt-print-active,
+  body.receipt-print-mode .receipt-print-root.receipt-print-active * {
+    visibility: visible !important;
+  }
+
+  body.receipt-print-mode .receipt-print-root.receipt-print-active {
+    position: absolute !important;
+    inset: 0 auto auto 0 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 16px !important;
+    border: 1px solid #d1d5db !important;
+    border-radius: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+  }
+
+  body.receipt-print-mode .receipt-print-root.receipt-print-active * {
+    color: #111111 !important;
+    background: transparent !important;
+    border-color: #d1d5db !important;
+    box-shadow: none !important;
+  }
+
+  body.receipt-print-mode .receipt-print-root.receipt-print-active a {
+    color: #111111 !important;
+    text-decoration: underline !important;
+  }
+
+  .receipt-print-hide {
+    display: none !important;
+  }
+
+  .receipt-print-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}

@@ -16,6 +16,38 @@ bridge.
 - Provides a `/api/orders/history?address=...` endpoint the frontend
   consumes for transaction history.
 
+### Consistent order-history pagination
+
+`GET /api/orders/history` uses a versioned opaque `nextCursor`. The initial
+page captures the highest matching internal order id in the same query; later
+pages keep that upper boundary and use `(created_at, public_id)` as a stable
+newest-first keyset. New orders announced after the initial page are therefore
+excluded, including orders created in the same second. Cursors are scoped to
+the requested address and coordinator network. Existing version-1 cursors
+remain accepted for clients already paging when the coordinator is upgraded;
+new requests receive version-2 cursors with the snapshot boundary.
+
+This is a bounded view, not a long-lived database transaction: deleting an
+order after the first page removes it from later pages, which may consequently
+be empty. Such a final response has `hasMore: false` and `nextCursor: null`.
+
+For example, with four existing orders ordered newest-first and a page size of
+two, the first request returns `[newest-1, newest-2]` and a cursor. If a fifth
+order is announced before the next request, following that cursor still returns
+`[older-1, older-2]`; the new order is not included or duplicated:
+
+```bash
+curl -sS --get 'http://localhost:3001/api/orders/history' \
+  --data-urlencode 'address=0x1111111111111111111111111111111111111111' \
+  --data-urlencode 'limit=2'
+
+# Copy pagination.nextCursor from the first response:
+curl -sS --get 'http://localhost:3001/api/orders/history' \
+  --data-urlencode 'address=0x1111111111111111111111111111111111111111' \
+  --data-urlencode 'limit=2' \
+  --data-urlencode 'cursor=<nextCursor from first response>'
+```
+
 ## What this service deliberately does NOT do
 
 - Hold user funds. Ever. Every cross-chain movement is gated by
@@ -136,6 +168,74 @@ The schema in `coordinator/migrations/` is applied automatically on startup.
 All migrations are idempotent, so it's safe to run the coordinator against
 an existing database.
 
+## Order history
+
+`GET /api/orders/history` returns one address's orders, newest first
+(`createdAt`, then `id`, both descending).
+
+| Query parameter | Meaning |
+|-----------------|---------|
+| `address` | Required. Matches either leg of the order. `eth` and `stellar` are accepted as aliases. |
+| `direction` | Optional. `eth_to_xlm` or `xlm_to_eth`. Omit it for both directions. |
+| `limit` | Optional page size, 1 to 200. Defaults to 50. |
+| `cursor` | Optional. The `nextCursor` of the previous page, passed back unchanged. |
+| `network` | Optional. Must match the coordinator's network when present. |
+
+The direction filter runs in the database query, before the limit, so
+`limit`, `count` and `hasMore` all refer to matching orders only.
+
+### Two-page example
+
+A wallet has three `xlm_to_eth` orders, mixed in with `eth_to_xlm` ones.
+(Orders are abbreviated here.)
+
+```http
+GET /api/orders/history?address=0x1111...&direction=xlm_to_eth&limit=2
+```
+
+```json
+{
+  "transactions": [
+    { "id": "8888...", "direction": "xlm_to_eth", "createdAt": 1700000000 },
+    { "id": "6666...", "direction": "xlm_to_eth", "createdAt": 1700000000 }
+  ],
+  "pagination": { "limit": 2, "count": 2, "hasMore": true, "nextCursor": "eyJ2Ijoy..." }
+}
+```
+
+Repeat the request with the cursor and the **same** `direction`:
+
+```http
+GET /api/orders/history?address=0x1111...&direction=xlm_to_eth&limit=2&cursor=eyJ2Ijoy...
+```
+
+```json
+{
+  "transactions": [
+    { "id": "4444...", "direction": "xlm_to_eth", "createdAt": 1699999999 }
+  ],
+  "pagination": { "limit": 2, "count": 1, "hasMore": false, "nextCursor": null }
+}
+```
+
+### Changing direction
+
+A cursor is bound to the address, network and direction filter it was issued
+for. Changing, adding or removing `direction` while sending an old cursor
+returns `400`:
+
+```json
+{
+  "error": "invalid_cursor",
+  "reason": "direction_mismatch",
+  "message": "Cursor was issued for a different direction filter"
+}
+```
+
+To switch direction, drop the cursor and start again from the first page.
+Cursors issued before the filter existed remain valid for unfiltered requests
+only.
+
 ## Restart safety (cursors and replay)
 
 The coordinator persists the last fully processed Ethereum block and Soroban
@@ -151,6 +251,120 @@ or the Stellar network passphrase). Applied claim/refund events are recorded in
 - A cursor saved for a different network (for example testnet vs mainnet) makes
   startup fail with `CursorMismatchError` instead of replaying the wrong chain.
 - Tests use fixture events only (`test/chain-events.test.ts`); no live RPC.
+
+## Order history freshness
+
+`GET /api/orders/history` includes additive `freshness` metadata so clients
+can tell whether an empty or short page reflects current data. `observedAt` is
+the newest persisted `updated_at` for any order touching the requested
+address (source or destination). It is computed across the whole address
+scope, independent of `limit`, `cursor` or the `address`/`eth`/`stellar`
+alias used in the request. Two covering indexes (`src_address, updated_at`
+and `dst_address, updated_at`) keep the lookup off a full table scan.
+
+```json
+{
+  "transactions": [],
+  "pagination": { "limit": 50, "count": 0, "hasMore": false, "nextCursor": null },
+  "freshness": {
+    "state": "unknown",
+    "observedAt": null,
+    "referenceTime": 1700000000,
+    "ageSeconds": null,
+    "staleAfterSeconds": 300
+  }
+}
+```
+
+- `unknown` means the address scope has no persisted observation yet.
+- `fresh` means `ageSeconds <= staleAfterSeconds`; otherwise `stale`.
+- `ageSeconds` is clamped to `0` when the stored timestamp is ahead of the
+  server clock (`referenceTime`).
+- `staleAfterSeconds` defaults to `300` and can be set with the
+  `historyStaleAfterSeconds` route option; `now` can be injected for tests.
+
+## Offline reconciliation (#575)
+
+The `reconcile` CLI compares a saved order export with a listener observation
+export. It is read-only: it reads two local JSON files and never opens the
+database or contacts a live Ethereum or Soroban RPC.
+
+- Both files must be valid JSON, at most **1 MiB** (`1048576` bytes),
+  and contain at most **5000** orders / observations.
+- `network` must match before any reference is compared.
+- References match only within the same chain (`ethereum`, or Stellar —
+  `stellar` and `soroban` are treated as the same chain). A match uses any of
+  `txHash`, `orderId` or `hashlock`.
+- `--mode summary` (default) prints counts only. `--mode detail` also prints
+  `unmatchedObservations`, `missingReferences` and `ambiguousDuplicates` in a
+  deterministic order.
+
+### Reproducible example
+
+```bash
+cd coordinator
+cat > /tmp/orders.json <<'JSON'
+{
+  "version": 1,
+  "network": "testnet",
+  "orders": [{
+    "publicId": "order-1",
+    "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "src": { "chain": "ethereum", "txHash": "0xsrc", "orderId": "1" },
+    "dst": { "chain": "stellar", "txHash": "0xdst", "orderId": "5" }
+  }]
+}
+JSON
+
+cat > /tmp/observations.json <<'JSON'
+{
+  "version": 1,
+  "network": "testnet",
+  "observations": [{
+    "chain": "ethereum",
+    "kind": "lock",
+    "txHash": "0xsrc",
+    "blockNumber": 100,
+    "orderId": "1",
+    "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }]
+}
+JSON
+
+pnpm reconcile --mode detail --orders /tmp/orders.json --observations /tmp/observations.json
+```
+
+Expected output:
+
+```json
+{
+  "network": { "orders": "testnet", "observations": "testnet" },
+  "counts": {
+    "orders": 1,
+    "references": 2,
+    "observations": 1,
+    "matchedReferences": 1,
+    "matchedObservations": 1,
+    "unmatchedObservations": 0,
+    "missingReferences": 1,
+    "ambiguousDuplicates": 0
+  },
+  "status": "differences",
+  "unmatchedObservations": [],
+  "missingReferences": [
+    {
+      "publicId": "order-1",
+      "network": "testnet",
+      "chain": "stellar",
+      "txHash": "0xdst",
+      "orderId": "5",
+      "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "no_observation"
+    }
+  ],
+  "ambiguousDuplicates": []
+}
+```
 
 ## Tests
 
@@ -268,3 +482,53 @@ running it when no fixtures exist is a safe no-op.
 > does **not** remove existing fixtures from the database. It only prevents
 > new fixtures from being seeded on next startup. Use one of the removal
 > methods above to clean up.
+
+## Transaction history date filter
+
+`GET /api/orders/history` accepts optional `from` and `to` query parameters as
+non-negative integer Unix seconds. The range is half-open:
+`created_at >= from` and `created_at < to`. The filter is applied before the
+keyset cursor, so paging inside a range never leaks orders outside it.
+
+- Both parameters are optional; omit one to leave that side open.
+- `from > to` or a malformed bound returns `400 invalid_date_range`.
+- The issued cursor is bound to the same `from`/`to` pair. Reusing a cursor
+  with a different range (or no range) returns `400 invalid_cursor` with
+  `reason: "filter_mismatch"`.
+
+### Reproducible example
+
+Suppose the coordinator holds three orders for `0x1111...1111` created at Unix
+seconds `1700000000`, `1700000100`, and `1700000200`.
+
+```bash
+# Inclusive local-day bounds are translated by the frontend into UTC seconds:
+# from = 1700000100 (inclusive), to = 1700000200 (exclusive).
+curl "http://localhost:3001/api/orders/history?address=0x1111111111111111111111111111111111111111&from=1700000100&to=1700000200&limit=1"
+```
+
+Expected first response (only the order at `1700000100`; the row at
+`1700000200` is excluded by the half-open upper bound):
+
+```json
+{
+  "transactions": [{ "id": "order-b", "createdAt": 1700000100 }],
+  "pagination": { "limit": 1, "count": 1, "hasMore": false, "nextCursor": null }
+}
+```
+
+Reusing that request's cursor with different bounds:
+
+```bash
+curl "http://localhost:3001/api/orders/history?address=0x1111111111111111111111111111111111111111&from=1700000000&to=1700000100&cursor=<previous-nextCursor>"
+```
+
+Expected response:
+
+```json
+{
+  "error": "invalid_cursor",
+  "reason": "filter_mismatch",
+  "message": "Cursor was issued for a different date range"
+}
+```

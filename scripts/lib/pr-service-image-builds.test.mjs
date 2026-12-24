@@ -30,11 +30,11 @@ describe("PR service image builds", () => {
     assert.equal(job.includes("packages: write"), false, "PR builds must not request packages:write");
 
     for (const [stepName, context] of [
-      ["Build resolver image", "./resolver"],
+      ["Build resolver image", "."],
       ["Build relayer image", "./relayer"],
     ]) {
       const step = buildStepBlock(job, stepName);
-      assert.match(step, new RegExp(`context:\\s*${context.replace(".", "\\.")}`));
+      assert.match(step, new RegExp(`context:\\s*${context.replaceAll(".", "\\.")}\\s*(?:\\r?\\n|$)`));
       assert.match(step, /push:\s*false/);
       assert.equal(step.includes("push: true"), false);
     }

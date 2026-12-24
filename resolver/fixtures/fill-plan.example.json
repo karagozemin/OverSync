@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "description": "Deterministic planner fixtures for the local fill-plan adapter.",
+  "cases": [
+    {
+      "id": "eth-to-xlm-default-fee",
+      "order": {
+        "sourceChain": "ethereum",
+        "orderId": "42",
+        "sender": "0x1111111111111111111111111111111111111111",
+        "beneficiary": "0x2222222222222222222222222222222222222222",
+        "token": "0x0000000000000000000000000000000000000000",
+        "amount": "1000000000000000000",
+        "safetyDeposit": "1000000000000000",
+        "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "timelock": "1800003600"
+      },
+      "timing": {
+        "nowSeconds": 1800000000,
+        "timelockBufferSeconds": 600
+      },
+      "pricing": {
+        "feeBasisPoints": 10
+      },
+      "expected": {
+        "ok": true,
+        "direction": "eth_to_xlm",
+        "destination": {
+          "destinationChain": "stellar",
+          "beneficiary": "0x2222222222222222222222222222222222222222",
+          "refundAddress": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+          "token": "0x0000000000000000000000000000000000000000",
+          "amount": "999000000000000000",
+          "safetyDeposit": "1000000000000000",
+          "hashlock": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "timelockSeconds": "3000"
+        }
+      }
+    },
+    {
+      "id": "xlm-to-eth-custom-fee",
+      "order": {
+        "sourceChain": "stellar",
+        "orderId": "99",
+        "sender": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB422",
+        "beneficiary": "GBV4G7G6Y6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6",
+        "token": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+        "amount": "10000000000",
+        "safetyDeposit": "100000000",
+        "hashlock": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "timelock": "1800003600"
+      },
+      "timing": {
+        "nowSeconds": 1800000000,
+        "timelockBufferSeconds": 600
+      },
+      "pricing": {
+        "feeBasisPoints": 25
+      },
+      "expected": {
+        "ok": true,
+        "direction": "xlm_to_eth",
+        "destination": {
+          "destinationChain": "ethereum",
+          "beneficiary": "GBV4G7G6Y6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6ZQ6",
+          "refundAddress": "0x00000000000000000000000000000000000000e2",
+          "token": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC",
+          "amount": "9975000000",
+          "safetyDeposit": "100000000",
+          "hashlock": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "timelockSeconds": "3000"
+        }
+      }
+    }
+  ]
+}

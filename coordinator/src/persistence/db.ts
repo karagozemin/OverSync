@@ -321,7 +321,8 @@ async function openPostgresDatabase(url: string): Promise<PostgresDatabase> {
   const migrationFiles = [
     // Add migrations in order. For now, just the initial migration.
     "001_initial.sql",
-    "002_chain_cursors.sql"
+    "002_chain_cursors.sql",
+    "003_history_freshness_indexes.sql"
   ];
 
   for (const file of migrationFiles) {

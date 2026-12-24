@@ -5,6 +5,7 @@ export * from "./assets/index.js";
 export * from "./amounts/index.js";
 export * from "./errors/index.js";
 export * from "./explorers/index.js";
+export * from "./receipts/index.js";
 export * from "./deployment-evidence/index.js";
 export {
   EthereumHTLCClient,
@@ -24,3 +25,4 @@ export {
 export * from "./rpc-response-limit.js";
 export * from "./soroban-listener-rpc.js";
 export * from "./rpc-response.js";
+export * from "./transfer-history/index.js";
