@@ -49,7 +49,12 @@ export interface ChainCursor {
   /** Opaque RPC pagination cursor (Soroban), if any. */
   cursor: string | null;
 }
-export type Direction = "eth_to_xlm" | "xlm_to_eth";
+export const DIRECTIONS = ["eth_to_xlm", "xlm_to_eth"] as const;
+export type Direction = (typeof DIRECTIONS)[number];
+
+export function isDirection(value: unknown): value is Direction {
+  return DIRECTIONS.some((direction) => direction === value);
+}
 
 export interface OrderRow {
   id: number;
@@ -187,6 +192,15 @@ interface OrderDbRow {
   updated_at: number;
 }
 
+interface OrderHistoryDbRow extends OrderDbRow {
+  history_snapshot_id: number | null;
+}
+
+export interface OrderHistoryPage {
+  rows: OrderRow[];
+  snapshotId: number | null;
+}
+
 function rowToOrder(r: OrderDbRow): OrderRow {
   return {
     id: Number(r.id),
@@ -226,6 +240,7 @@ export class OrdersRepository {
   private readonly byPublicId: Statement;
   private readonly byHashlock: Statement;
   private readonly byAddress: Statement;
+  private readonly latestObservation: Statement;
   private readonly bySrcOrderId: Statement;
   private readonly byDstOrderId: Statement;
   private readonly byPreimage: Statement;
@@ -265,18 +280,41 @@ export class OrdersRepository {
     // Keyset pagination. `created_at` is only second-resolution, so `public_id`
     // is the tiebreaker that makes the ordering total — without it, rows
     // sharing a second get dropped between pages or repeated. `OFFSET` is
-    // deliberately not used: a row inserted mid-pagination would shift the
-    // window and hide an existing order.
+    // deliberately not used. The CTE captures a user-scoped high-water mark
+    // in the same statement as the first page, excluding concurrent inserts.
     this.byAddress = db.prepare(`
-      SELECT * FROM orders
-      WHERE (src_address = :addr OR dst_address = :addr)
+      WITH history_snapshot AS (
+        SELECT MAX(id) AS snapshot_id FROM orders
+        WHERE src_address = :addr OR dst_address = :addr
+      )
+      SELECT orders.*, history_snapshot.snapshot_id AS history_snapshot_id
+      FROM orders CROSS JOIN history_snapshot
+      WHERE (orders.src_address = :addr OR orders.dst_address = :addr)
+        AND (:hasDirection = 0 OR orders.direction = :direction)
+        AND (:hasFrom = 0 OR orders.created_at >= :fromTs)
+        AND (:hasTo = 0 OR orders.created_at < :toTs)
         AND (
           :hasCursor = 0
-          OR created_at < :cursorCreatedAt
-          OR (created_at = :cursorCreatedAt AND public_id < :cursorPublicId)
+          OR orders.created_at < :cursorCreatedAt
+          OR (orders.created_at = :cursorCreatedAt AND orders.public_id < :cursorPublicId)
         )
-      ORDER BY created_at DESC, public_id DESC
+        AND (
+          (:captureSnapshot = 1 AND orders.id <= history_snapshot.snapshot_id)
+          OR (:hasSnapshot = 1 AND orders.id <= :snapshotId)
+          OR :legacyUnbounded = 1
+        )
+      ORDER BY orders.created_at DESC, orders.public_id DESC
       LIMIT :limit
+    `);
+    // Newest persisted observation for one address, independent of page size
+    // or cursor. Each branch uses the address index, so a history page never
+    // needs a full table scan.
+    this.latestObservation = db.prepare(`
+      SELECT MAX(observed_at) AS ts FROM (
+        SELECT MAX(updated_at) AS observed_at FROM orders WHERE src_address = :addr
+        UNION ALL
+        SELECT MAX(updated_at) AS observed_at FROM orders WHERE dst_address = :addr
+      ) AS latest
     `);
     this.bySrcOrderId = db.prepare(`
       SELECT * FROM orders WHERE src_chain = :chain AND src_order_id = :orderId
@@ -513,25 +551,74 @@ export class OrdersRepository {
   }
 
   /**
+   * Newest `updated_at` persisted for any order touching `addr` (as source or
+   * destination), or `null` when the scope has no rows. Independent of
+   * pagination and of any page filters.
+   */
+  async getLatestObservation(addr: string): Promise<number | null> {
+    const row = await this.get<{ ts: number | string | null }>(
+      this.latestObservation,
+      { addr }
+    );
+    if (!row || row.ts === null || row.ts === undefined) return null;
+    return Number(row.ts);
+  }
+
+  /**
    * One page of an address's order history, newest first.
    *
    * Pass `before` to continue from a previous page's last row. Rows strictly
    * older than that keyset are returned, so an order inserted after the first
    * page was served cannot push an already-seen order off the end.
+   *
+   * `direction` is applied in SQL, before `LIMIT`, so a page is only short
+   * when there really are no more matching orders.
+   *
+   * `range` is a half-open UTC interval in Unix seconds:
+   * `created_at >= from` (when set) and `created_at < to` (when set). It is
+   * applied before the keyset condition so page boundaries stay inside the
+   * selected window.
    */
   async findByAddressPage(
     addr: string,
     limit: number,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    direction?: Direction,
+    range?: { from?: number; to?: number }
   ): Promise<OrderRow[]> {
-    const rows = await this.all<OrderDbRow>(this.byAddress, {
+    return (await this.findByAddressHistoryPage(addr, limit, before, undefined, false, direction, range)).rows;
+  }
+
+  async findByAddressHistoryPage(
+    addr: string,
+    limit: number,
+    before?: { createdAt: number; publicId: string },
+    snapshotId?: number,
+    captureSnapshot = false,
+    direction?: Direction,
+    range?: { from?: number; to?: number }
+  ): Promise<OrderHistoryPage> {
+    const rows = await this.all<OrderHistoryDbRow>(this.byAddress, {
       addr,
       limit,
+      hasSnapshot: snapshotId === undefined ? 0 : 1,
+      snapshotId: snapshotId ?? 0,
+      captureSnapshot: captureSnapshot ? 1 : 0,
+      legacyUnbounded: !captureSnapshot && snapshotId === undefined ? 1 : 0,
+      hasDirection: direction ? 1 : 0,
+      direction: direction ?? "",
+      hasFrom: range?.from !== undefined ? 1 : 0,
+      fromTs: range?.from ?? 0,
+      hasTo: range?.to !== undefined ? 1 : 0,
+      toTs: range?.to ?? 0,
       hasCursor: before ? 1 : 0,
       cursorCreatedAt: before?.createdAt ?? 0,
       cursorPublicId: before?.publicId ?? ""
     });
-    return rows.map(rowToOrder);
+    const resultSnapshotId = captureSnapshot
+      ? rows[0]?.history_snapshot_id ?? null
+      : snapshotId ?? null;
+    return { rows: rows.map(rowToOrder), snapshotId: resultSnapshotId };
   }
 
   async getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {

@@ -7,7 +7,7 @@ import {
 } from "viem";
 import { HTLC_ESCROW_ABI } from "./abi.js";
 import * as Errors from "../errors/index.js";
-const { OverSyncError, OverSyncErrorCode, normalizeError } = Errors;
+const { OverSyncError, OverSyncErrorCode, normalizeError, normalizeProviderReadError } = Errors;
 import { assertValidSecretFormat } from "../secrets/index.js";
 
 export { HTLC_ESCROW_ABI } from "./abi.js";
@@ -160,7 +160,7 @@ export class EthereumHTLCClient {
       })) as OrderData;
       return result;
     } catch (err) {
-      throw normalizeError(err);
+      throw normalizeProviderReadError(err);
     }
   }
 

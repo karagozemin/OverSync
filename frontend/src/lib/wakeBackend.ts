@@ -1,11 +1,11 @@
 function wakeUrl(): string {
   const apiBase = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
-  return `${apiBase}/api/health`;
+  return `${apiBase}/api/wake`;
 }
 
 /**
  * Tell the relayer someone opened the app so chain pollers stay attentive.
- * Resolves once the health request settles; it never touches an order route.
+ * Resolves once the wake request settles; it never touches an order route.
  */
 export async function wakeBackend(): Promise<void> {
   await fetch(wakeUrl(), { method: 'GET', keepalive: true });

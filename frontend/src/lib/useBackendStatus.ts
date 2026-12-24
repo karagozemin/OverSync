@@ -1,3 +1,4 @@
+import { resolveApiBaseUrl } from './orderRecovery';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   DEFAULT_BACKEND_HEALTH_THRESHOLDS,
@@ -10,6 +11,15 @@ import {
   type BackendReadiness,
   type HealthObservation,
 } from './backendHealth';
+import {
+  appendCheck,
+  classifyHttpStatus,
+  historyForNetwork,
+  type CheckOutcome,
+  type CheckReason,
+  type CheckRecord,
+  type DiagnosticNetwork,
+} from './backendDiagnostics';
 
 export type { BackendHealthStatus, BackendReadiness };
 
@@ -35,6 +45,10 @@ export interface BackendStatusState {
   probe: () => Promise<void>;
   retry: () => Promise<void>;
   refresh: () => Promise<void>;
+  /** The network the history below belongs to. */
+  network: DiagnosticNetwork;
+  /** Last few check outcomes for `network`, newest first. No URLs, addresses or raw errors. */
+  history: CheckRecord[];
 }
 
 export interface BackendHealthOptions {
@@ -49,17 +63,25 @@ const DEFAULT_POLL_INTERVAL_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 5_000;
 const CLOCK_TICK_MS = 1_000;
 
-function getApiBase(): string {
-  return import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
-}
-
 function getConnection(): EventTarget | null {
   if (typeof navigator === 'undefined') return null;
   const candidate = (navigator as Navigator & { connection?: EventTarget }).connection;
   return candidate ?? null;
 }
 
-export function useBackendStatus(options: BackendHealthOptions = {}): BackendStatusState {
+/**
+ * Polls the coordinator's `/api/health`, feeds each result into the timed health
+ * model, and keeps a short, sanitized history of the raw outcomes for the
+ * active network.
+ *
+ * Switching `network` clears the history and the health state, cancels the
+ * probe in flight and starts a fresh one. A response that arrives after the
+ * switch is ignored, so it can never be recorded against the new network.
+ */
+export function useBackendStatus(
+  network: DiagnosticNetwork = 'testnet',
+  options: BackendHealthOptions = {},
+): BackendStatusState {
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const now = options.now ?? Date.now;
@@ -82,10 +104,12 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
   const [lastProbeStartedAt, setLastProbeStartedAt] = useState<number | null>(null);
   const [probeFeedback, setProbeFeedback] = useState<string | null>(null);
   const [clock, setClock] = useState(now);
+  const [history, setHistory] = useState<CheckRecord[]>([]);
 
   const abortRef = useRef<AbortController | null>(null);
   const requestIdRef = useRef(0);
   const lastProbeStartedAtRef = useRef<number | null>(null);
+  const networkRef = useRef<DiagnosticNetwork>(network);
 
   const applyObservation = useCallback(
     (observation: HealthObservation) => {
@@ -123,6 +147,13 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
       const controller = new AbortController();
       abortRef.current = controller;
       const requestId = ++requestIdRef.current;
+      const checkedNetwork = networkRef.current;
+      const record = (outcome: CheckOutcome, reason: CheckReason) => {
+        const observedAt = now();
+        setHistory((previous) =>
+          appendCheck(previous, { observedAt, network: checkedNetwork, outcome, reason }),
+        );
+      };
       let timedOut = false;
       const timeoutId = window.setTimeout(() => {
         timedOut = true;
@@ -137,7 +168,7 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
       }
 
       try {
-        const response = await fetch(`${getApiBase()}/health`, {
+        const response = await fetch(`${resolveApiBaseUrl()}/api/health`, {
           signal: controller.signal,
           cache: 'no-store',
           headers: { Accept: 'application/json' },
@@ -148,6 +179,7 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
 
         if (!response.ok) {
           const message = `Server responded with ${response.status}`;
+          record('unavailable', classifyHttpStatus(response.status));
           applyObservation({ kind: 'failure', at: now(), latencyMs, message });
           if (trigger === 'manual') setProbeFeedback(`Health check failed: ${message}`);
           return;
@@ -162,6 +194,7 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
           (body as Record<string, unknown>).status === 'ok';
 
         if (isOk) {
+          record('reachable', 'ok');
           applyObservation({ kind: 'success', at: now(), latencyMs });
           if (trigger === 'manual') {
             setProbeFeedback(
@@ -171,6 +204,7 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
             );
           }
         } else {
+          record('degraded', 'unexpected-body');
           applyObservation({
             kind: 'degraded',
             at: now(),
@@ -185,6 +219,7 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
         if (requestId !== requestIdRef.current) return;
 
         const message = timedOut ? 'Connection timed out' : 'Cannot reach coordinator';
+        record('unavailable', timedOut ? 'timeout' : 'unreachable');
         applyObservation({ kind: 'failure', at: now(), message });
         if (trigger === 'manual') setProbeFeedback(`Health check failed: ${message}`);
       } finally {
@@ -200,8 +235,15 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
   const probe = useCallback(() => runProbe('manual'), [runProbe]);
 
   // Poll on a fixed cadence and tear down both the interval and any in-flight
-  // request when the component unmounts.
+  // request on unmount. A network switch re-runs this: it drops what was
+  // observed on the previous network and probes again right away.
   useEffect(() => {
+    if (networkRef.current !== network) {
+      networkRef.current = network;
+      setHistory([]);
+      setHealth(createBackendHealthState());
+      setProbeFeedback(null);
+    }
     void runProbe('auto');
     const intervalId = window.setInterval(() => {
       void runProbe('auto');
@@ -211,7 +253,7 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
       window.clearInterval(intervalId);
       cancelProbe();
     };
-  }, [cancelProbe, pollIntervalMs, runProbe]);
+  }, [cancelProbe, network, pollIntervalMs, runProbe]);
 
   // Keep observation age and probe cooldown moving without re-fetching.
   useEffect(() => {
@@ -281,5 +323,9 @@ export function useBackendStatus(options: BackendHealthOptions = {}): BackendSta
     probe,
     retry: probe,
     refresh: probe,
+    network,
+    // Filtered on read as well, so a record from the previous network can never
+    // show for the current one, even for a render between a switch and its cleanup.
+    history: historyForNetwork(history, network),
   };
 }

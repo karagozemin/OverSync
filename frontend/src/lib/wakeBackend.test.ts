@@ -6,7 +6,7 @@ afterEach(() => {
 });
 
 describe('wakeBackend', () => {
-  it('only calls the health endpoint', async () => {
+  it('only calls the wake endpoint', async () => {
     const fetchMock = vi.fn().mockResolvedValue({} as Response);
     vi.stubGlobal('fetch', fetchMock);
 
@@ -14,7 +14,7 @@ describe('wakeBackend', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0];
-    expect(String(url)).toMatch(/\/api\/health$/);
+    expect(String(url)).toMatch(/\/api\/wake$/);
     expect(String(url)).not.toMatch(/\/orders?(\/|$|\?)/i);
     expect(init).toMatchObject({ method: 'GET', keepalive: true });
   });

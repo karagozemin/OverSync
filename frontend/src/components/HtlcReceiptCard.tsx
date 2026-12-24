@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { AlertTriangle, ArrowRight, Clock, ExternalLink, FileText, Printer, ShieldCheck } from 'lucide-react';
 import type { HtlcReceiptData } from '../lib/parseHtlcReceipt';
+import { compareReceiptAmounts } from '../lib/receiptAmountComparison';
 import type { PublicReceiptStatus } from '@oversync/sdk/receipts';
 import SafeExternalLink from './SafeExternalLink';
 
@@ -15,6 +16,13 @@ const STATUS_CLASSES: Record<PublicReceiptStatus, string> = {
   refunded: 'text-emerald-400 bg-emerald-500/20',
   failed: 'text-red-400 bg-red-500/20',
 };
+
+const COMPARISON_LABELS = {
+  matched: 'Matches estimate',
+  above_estimate: 'Above estimate',
+  below_estimate: 'Below estimate',
+  unavailable: 'Comparison unavailable',
+} as const;
 
 const PRINT_BODY_CLASS = 'receipt-print-mode';
 
@@ -49,9 +57,23 @@ export default function HtlcReceiptCard({ receipt }: Props) {
 
   const statusClass = STATUS_CLASSES[publicReceipt.status];
   const hasIncomplete = publicReceipt.incomplete.length > 0;
+  const shouldCompare =
+    receipt.savedEstimate !== undefined || receipt.recordedAmount !== undefined;
+  const comparison = shouldCompare
+    ? compareReceiptAmounts({
+        direction: receipt.direction,
+        orderId: receipt.orderId,
+        asset: receipt.toToken,
+        network: receipt.destinationNetwork ?? receipt.destinationChain,
+        expected: receipt.savedEstimate,
+        recorded: receipt.recordedAmount,
+      })
+    : null;
 
   return (
     <section
+      key={receipt.orderId}
+      data-order-id={receipt.orderId}
       aria-label="Public transfer receipt"
       data-testid="htlc-receipt"
       className={`receipt-print-root mt-3 rounded-xl border border-cyan-200/15 bg-cyan-500/[0.04] p-4 text-sm ${
@@ -125,6 +147,47 @@ export default function HtlcReceiptCard({ receipt }: Props) {
           </dd>
         </div>
       </dl>
+
+      {comparison && (
+        <section
+          key={`comparison-${receipt.orderId}`}
+          aria-label={`Destination amount comparison for order ${receipt.orderId}`}
+          className="receipt-print-break mb-3 rounded-lg border border-white/10 bg-black/20 px-3 py-2"
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-slate-400">Expected vs recorded</span>
+            <span className="font-semibold text-white">
+              {COMPARISON_LABELS[comparison.status]}
+            </span>
+          </div>
+          {comparison.status === 'unavailable' ? (
+            <p className="mt-1 text-[11px] text-slate-400" role="status">
+              {comparison.detail}
+            </p>
+          ) : (
+            <dl className="mt-1.5 space-y-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-slate-500">Expected</dt>
+                <dd className="font-mono text-slate-200">
+                  {comparison.expectedFormatted} {comparison.asset}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-slate-500">Recorded</dt>
+                <dd className="font-mono text-slate-200">
+                  {comparison.recordedFormatted} {comparison.asset}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-slate-500">Difference</dt>
+                <dd className="font-mono text-white">
+                  {comparison.signedDifferenceFormatted} {comparison.asset}
+                </dd>
+              </div>
+            </dl>
+          )}
+        </section>
+      )}
 
       <div className="mb-3 space-y-1.5" role="list" aria-label="Chain references">
         {publicReceipt.references.map((reference) => (

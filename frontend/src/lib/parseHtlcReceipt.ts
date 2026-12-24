@@ -4,6 +4,7 @@ import {
   type PublicTransferReceipt,
   type ReceiptReferenceKind,
 } from "@oversync/sdk/receipts";
+import type { ReceiptAmountSide } from "./receiptAmountComparison";
 
 /**
  * ABI fragments for the two HTLC versions OverSync currently supports.
@@ -81,7 +82,7 @@ export interface HtlcReceiptData {
   orderId: string;
   sourceChain: string;
   destinationChain: string;
-  lockTx: ReceiptExplorerLink;
+  lockTx: ReceiptExplorerLink | null;
   claimTx: ReceiptExplorerLink | null;
   refundTx: ReceiptExplorerLink | null;
   finalState: 'pending' | 'completed' | 'refunded' | 'failed';
@@ -92,6 +93,12 @@ export interface HtlcReceiptData {
   fromToken: string;
   toToken: string;
   estimatedAmount: string;
+  /** Optional saved destination estimate scoped to order, asset and network. */
+  savedEstimate?: ReceiptAmountSide | null;
+  /** Optional recorded destination amount scoped to order, asset and network. */
+  recordedAmount?: ReceiptAmountSide | null;
+  /** Optional destination network identifier for strict comparison scoping. */
+  destinationNetwork?: string;
   networkMode: 'testnet' | 'mainnet';
   ethTxHash: string | null;
   stellarTxHash: string | null;
@@ -132,6 +139,9 @@ export function buildHtlcReceipt(params: {
   refundNetwork?: 'ethereum' | 'stellar';
   timelockUnixSeconds?: number;
   generatedAt?: string | number | Date | null;
+  savedEstimate?: ReceiptAmountSide | null;
+  recordedAmount?: ReceiptAmountSide | null;
+  destinationNetwork?: string;
 }): HtlcReceiptData {
   const networkMode = params.networkMode ?? 'testnet';
   const publicReceipt = buildPublicTransferReceipt({
@@ -150,18 +160,11 @@ export function buildHtlcReceipt(params: {
     generatedAt: params.generatedAt ?? null,
   });
 
-  const lockTx =
-    toExplorerLink(publicReceipt, 'lock') ?? {
-      label: params.direction === 'eth-to-xlm' ? 'Etherscan' : 'Stellar Expert',
-      url: '',
-      hash: '',
-    };
-
   return {
     orderId: publicReceipt.orderId ?? '',
     sourceChain: publicReceipt.network.sourceLabel,
     destinationChain: publicReceipt.network.destinationLabel,
-    lockTx,
+    lockTx: toExplorerLink(publicReceipt, 'lock'),
     claimTx: toExplorerLink(publicReceipt, 'claim'),
     refundTx: toExplorerLink(publicReceipt, 'refund'),
     finalState: publicReceipt.status,
@@ -178,6 +181,11 @@ export function buildHtlcReceipt(params: {
     refundTxHash: params.refundTxHash ?? null,
     refundNetwork: params.refundNetwork ?? null,
     generatedAt: publicReceipt.generatedAt,
+    ...(params.savedEstimate !== undefined ? { savedEstimate: params.savedEstimate } : {}),
+    ...(params.recordedAmount !== undefined ? { recordedAmount: params.recordedAmount } : {}),
+    ...(params.destinationNetwork !== undefined
+      ? { destinationNetwork: params.destinationNetwork }
+      : {}),
     publicReceipt,
   };
 }

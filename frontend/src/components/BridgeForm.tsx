@@ -1,4 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { usePriceRate } from '../hooks/usePriceRate';
+import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
+import PriceRatePanel from './PriceRatePanel';
 import { 
   Horizon, 
   Asset, 
@@ -9,10 +12,24 @@ import {
 import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
-import { sanitizeAmountInput } from '../lib/sanitizeAmountInput';
-import { AlertTriangle, ArrowDownUp, CheckCircle2, Loader2, RefreshCw, Settings2 } from 'lucide-react';
+import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
+import { AlertTriangle, ArrowDownUp, CheckCircle2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import { wakeBackend } from '../lib/wakeBackend';
+import NetworkMismatchBanner from './NetworkMismatchBanner';
+import OrderRecoveryBanner from './OrderRecoveryBanner';
+import {
+  getActiveOrderId,
+  getActiveOrder,
+  setActiveOrder,
+  clearActiveOrder,
+  isResponseForCurrentOrder,
+  type RecoveredOrder,
+} from '../lib/orderRecovery';
+import { isOrderStale, checkOrderFreshness } from '../lib/orderFreshness';
+import RefundDialog from '../features/refund/RefundDialog';
+import type { Address } from 'viem';
+
 
 // Web3 imports for contract interaction
 declare global {
@@ -30,6 +47,9 @@ export interface BridgeFormProps {
   signStellarTransaction: (xdr: string, networkPassphrase?: string) => Promise<string>;
   /** Network/wallet mismatch detector from App. If omitted, guardrails are skipped. */
   networkState?: NetworkModeState;
+  initialOrderId?: string | null;
+  onClaim?: (order: RecoveredOrder) => Promise<void>;
+  onRefund?: (order: RecoveredOrder) => Promise<void>;
 }
 
   // Fixed token information
@@ -162,9 +182,12 @@ const PRODUCTION_API_BASE_URL = 'https://oversync-k36vx.ondigitalocean.app';
 const API_BASE_URL = import.meta.env.PROD
   ? ''
   : import.meta.env.VITE_API_BASE_URL || PRODUCTION_API_BASE_URL;
+
+// One fetcher for the module, so every render hands the hook the same function.
+const priceFetcher = createPriceFetcher(API_BASE_URL);
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
-export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState }: BridgeFormProps) {
+export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
   const { status: backendStatus, isReady: backendReady, isLoading: backendLoading, refresh: refreshBackendStatus } = useBackendStatus();
   const [isWakingBackend, setIsWakingBackend] = useState(false);
@@ -216,7 +239,6 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   }, []);
 
   const [amount, setAmount] = useState('');
-  const [estimatedAmount, setEstimatedAmount] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [orderCreated, setOrderCreated] = useState(false);
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -225,8 +247,6 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
   // Unified active/restored order state
   const [order, setOrder] = useState<RecoveredOrder | null>(null);
-  const [_isOrderLoading, setIsOrderLoading] = useState(false);
-  const [_orderRecoveryError, setOrderRecoveryError] = useState<string | null>(null);
 
   // Freshness state
   const [isStale, setIsStale] = useState(false);
@@ -257,8 +277,6 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
     activeOrderIdRef.current = idToRestore;
     setOrderId(idToRestore);
-    setIsOrderLoading(true);
-    setOrderRecoveryError(null);
 
     // If an existing order was saved locally for this id, restore it immediately so the UI is visible
     const cachedOrder = getActiveOrder();
@@ -271,19 +289,19 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
       setIsStale(isOrderStale(cachedOrder));
     }
 
+    const controller = new AbortController();
     setIsCheckingFreshness(true);
 
-    checkOrderFreshness(idToRestore)
+    checkOrderFreshness(idToRestore, { signal: controller.signal })
       .then((result) => {
         // Late response guard: ignore response for a different or older order id
-        if (!isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
+        if (controller.signal.aborted || !isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
           return;
         }
 
         setOrder(result.order);
         setOrderId(result.order.id);
         setOrderCreated(true);
-        setActiveOrderId(result.order.id);
         setActiveOrder(result.order);
 
         if (result.order.direction) {
@@ -294,16 +312,16 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
         setFreshnessError(null);
       })
       .catch((err: any) => {
-        if (!isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
+        if (controller.signal.aborted || !isResponseForCurrentOrder(activeOrderIdRef.current, idToRestore)) {
           return;
         }
         // Keep the restored order visible if the freshness request fails, with an explicit retry
         setFreshnessError(err?.message || 'Freshness verification failed');
       })
       .finally(() => {
-        setIsOrderLoading(false);
-        setIsCheckingFreshness(false);
+        if (!controller.signal.aborted) setIsCheckingFreshness(false);
       });
+    return () => controller.abort();
   }, [initialOrderId]);
 
   // Freshness check with explicit retry; keeps restored order visible on failure
@@ -333,14 +351,17 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   const targetNetworkMode: 'testnet' | 'mainnet' =
     order?.networkMode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet');
 
-  const isWalletNetworkMismatch = Boolean(networkState.hasAnyMismatch);
+  const isWalletNetworkMismatch = Boolean(networkState?.hasAnyMismatch);
   const isOrderNetworkMismatch = Boolean(
-    networkState.hasAnyMismatch ||
-    (order?.networkMode && networkState.mode !== order.networkMode)
+    networkState?.hasAnyMismatch ||
+    (order?.networkMode && (networkState?.mode ?? (networkInfo.isTestnet ? 'testnet' : 'mainnet')) !== order.networkMode)
   );
 
+  const canActOnOrder = backendReady && order && !isStale && !isOrderNetworkMismatch &&
+    !isCheckingFreshness && !freshnessError && !networkState?.guard?.disableUiActions;
+
   const handleClaim = async () => {
-    if (!order || isStale || isOrderNetworkMismatch || isClaiming) return;
+    if (!canActOnOrder || isClaiming) return;
     setIsClaiming(true);
     try {
       if (onClaim) {
@@ -356,7 +377,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   };
 
   const handleRefund = async () => {
-    if (!order || isStale || isOrderNetworkMismatch || isRefunding) return;
+    if (!canActOnOrder || isRefunding) return;
     setIsRefunding(true);
     try {
       if (onRefund) {
@@ -385,12 +406,18 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   // XLM/ETH rate, which diverged from what the relayer actually settled at
   // swap time. That is the bug behind "I expected 0.07 ETH but only got
   // 0.024 ETH" reports.
-  const [exchangeRate, setExchangeRate] = useState<number>(ETH_TO_XLM_RATE);
-  const [xlmUsdPrice, setXlmUsdPrice] = useState<number | null>(null);
-  const [ethUsdPrice, setEthUsdPrice] = useState<number | null>(null);
-  const [priceSource, setPriceSource] = useState<'coingecko' | 'cache' | 'fallback' | null>(null);
-  const [isLoadingRate, setIsLoadingRate] = useState(false);
-  const [rateLastUpdated, setRateLastUpdated] = useState<Date | null>(null);
+  // The rate is owned by `usePriceRate`: it refreshes on a freshness window, on source change and on
+  // demand, never because the amount changed. Edits recompute the estimate locally below.
+  const priceRate = usePriceRate({
+    source: direction,
+    fetchPrices: priceFetcher,
+    fallbackRate: ETH_TO_XLM_RATE,
+  });
+  const exchangeRate = priceRate.rate;
+  const estimatedAmount = useMemo(
+    () => estimateAmount(direction, amount, exchangeRate),
+    [direction, amount, exchangeRate]
+  );
   
   // From ve To tokenları
   const fromToken = direction === 'eth_to_xlm' ? ETH_TOKEN : XLM_TOKEN;
@@ -466,85 +493,11 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     };
   }, [direction, ethAddress, stellarAddress, networkInfo.stellar.horizonUrl]);
   
-  // Fetch live prices from the relayer whenever the user is about to need a
-  // quote. The relayer caches CoinGecko responses for 60s, so a flurry of
-  // keystrokes ends up as at most one network round-trip per minute. We use a
-  // ref-less cancelled flag to discard responses for stale renders.
-  useEffect(() => {
-    if (!amount || isNaN(parseFloat(amount))) {
-      setEstimatedAmount('');
-      return;
-    }
-
-    let cancelled = false;
-
-    const computeWith = (rate: number) => {
-      const inputAmount = parseFloat(amount);
-      if (direction === 'eth_to_xlm') {
-        const xlmAmount = inputAmount * rate;
-        setEstimatedAmount(xlmAmount.toFixed(2));
-      } else {
-        const ethAmount = inputAmount / rate;
-        setEstimatedAmount(ethAmount.toFixed(6));
-      }
-    };
-
-    const updateRateAndCalculate = async () => {
-      setIsLoadingRate(true);
-
-      try {
-        const res = await fetch(`${API_BASE_URL}/api/prices`);
-        if (!res.ok) throw new Error(`prices endpoint returned ${res.status}`);
-        const body = await res.json();
-
-        const xlmPerEth = Number(body?.xlmPerEth);
-        const ethUsd = Number(body?.ethUsd);
-        const xlmUsd = Number(body?.xlmUsd);
-
-        if (
-          !Number.isFinite(xlmPerEth) || xlmPerEth <= 0 ||
-          !Number.isFinite(ethUsd) || ethUsd <= 0 ||
-          !Number.isFinite(xlmUsd) || xlmUsd <= 0
-        ) {
-          throw new Error('prices endpoint returned malformed data');
-        }
-
-        if (cancelled) return;
-
-        setExchangeRate(xlmPerEth);
-        setEthUsdPrice(ethUsd);
-        setXlmUsdPrice(xlmUsd);
-        setPriceSource(body?.source ?? 'coingecko');
-        setRateLastUpdated(new Date(body?.fetchedAt ?? Date.now()));
-        computeWith(xlmPerEth);
-      } catch (err) {
-        if (cancelled) return;
-        // Backend unreachable — fall back to the hardcoded rate but make it
-        // obvious in the UI so the user does not get a misleading estimate.
-        console.warn('Falling back to hardcoded rate (relayer /api/prices unavailable):', err);
-        setExchangeRate(ETH_TO_XLM_RATE);
-        setEthUsdPrice(null);
-        setXlmUsdPrice(null);
-        setPriceSource('fallback');
-        setRateLastUpdated(new Date());
-        computeWith(ETH_TO_XLM_RATE);
-      } finally {
-        if (!cancelled) setIsLoadingRate(false);
-      }
-    };
-
-    updateRateAndCalculate();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [amount, direction]);
   
   // Yön değiştirme
   const handleSwapDirection = () => {
     setDirection(prev => prev === 'eth_to_xlm' ? 'xlm_to_eth' : 'eth_to_xlm');
     setAmount('');
-    setEstimatedAmount('');
   };
 
   // Form gönderimi - RELAYER API ÜZERİNDEN
@@ -590,6 +543,12 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
       return;
     }
     
+    const amountBaseUnits = parseAmountToBaseUnits(amount, fromToken.decimals);
+    if (amountBaseUnits === null || amountBaseUnits === 0n) {
+      alert(`Enter a positive amount with at most ${fromToken.decimals} decimal places.`);
+      return;
+    }
+
     setIsSubmitting(true);
     setStatusMessage('Hazırlanıyor...');
     
@@ -1304,16 +1263,13 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
   const handleReset = () => {
     if (isOrderNetworkMismatch || isStale) return;
     setAmount('');
-    setEstimatedAmount('');
     setOrderCreated(false);
     setOrderId(null);
     setOrder(null);
     activeOrderIdRef.current = null;
     clearActiveOrder();
-    clearActiveOrderId();
     setIsStale(false);
     setFreshnessError(null);
-    setOrderRecoveryError(null);
   };
 
   // Check if wallets are connected
@@ -1391,7 +1347,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
     <div className="w-full rounded-[1.25rem] p-4 swap-card-bg swap-card-border md:p-5 lg:p-6">
       {orderCreated ? (
         <div className="space-y-6 text-center">
-          {isOrderNetworkMismatch && (
+          {isOrderNetworkMismatch && networkState && (
             <div className="mb-4 text-left">
               <NetworkMismatchBanner
                 networkState={networkState}
@@ -1402,7 +1358,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           )}
 
           <div className="text-left">
-            <OrderStaleBanner
+            <OrderRecoveryBanner
               order={order}
               isStale={isStale}
               freshnessError={freshnessError}
@@ -1451,7 +1407,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
             <button
               type="button"
               onClick={handleClaim}
-              disabled={isStale || isOrderNetworkMismatch || isClaiming}
+              disabled={!canActOnOrder || isClaiming}
               aria-label="Claim order"
               className="button-hover-scale flex-1 rounded-full py-3 font-semibold transition bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-50 border border-cyan-400/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -1460,7 +1416,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
             <button
               type="button"
               onClick={handleRefund}
-              disabled={isStale || isOrderNetworkMismatch || isRefunding}
+              disabled={!canActOnOrder || isRefunding}
               aria-label="Refund order"
               className="button-hover-scale flex-1 rounded-full py-3 font-semibold transition bg-amber-500/20 hover:bg-amber-500/30 text-amber-50 border border-amber-400/30 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -1478,7 +1434,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
         </div>
       ) : (
         <form onSubmit={handleSubmit} className="space-y-3">
-          {isWalletNetworkMismatch && (
+          {isWalletNetworkMismatch && networkState && (
             <div className="mb-3">
               <NetworkMismatchBanner networkState={networkState} />
             </div>
@@ -1606,60 +1562,17 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
           </div>
 
           {/* Exchange Rate Info */}
-          <div className="surface-panel rounded-2xl p-2.5">
-              <div className="mb-1.5 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-cyan-200">
-                  <span>Exchange rate</span>
-                  {priceSource && priceSource !== 'fallback' && (
-                    <span
-                      className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-emerald-300"
-                      title={priceSource === 'cache' ? 'Served from 60s server-side cache' : 'Fresh from CoinGecko'}
-                    >
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                      live
-                    </span>
-                  )}
-                  {priceSource === 'fallback' && (
-                    <span
-                      className="text-[10px] uppercase tracking-wide text-indigo-200"
-                      title="The relayer price feed is unreachable; this is a hardcoded estimate."
-                    >
-                      fallback
-                    </span>
-                  )}
-                </div>
-                {isLoadingRate ? (
-                  <div className="flex items-center gap-1 text-xs text-cyan-200">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Updating...
-                  </div>
-                ) : (
-                  <div className="text-xs text-slate-400">
-                    {rateLastUpdated && `Updated ${rateLastUpdated.toLocaleTimeString()}`}
-                  </div>
-                )}
-              </div>
-              <div className="text-xs text-white">
-                1 ETH = {exchangeRate.toLocaleString(undefined, { maximumFractionDigits: 2 })} XLM
-                <span className="ml-1.5 text-slate-500">
-                  · 1 XLM = {(1 / exchangeRate).toLocaleString(undefined, { maximumFractionDigits: 8 })} ETH
-                </span>
-              </div>
-              {ethUsdPrice !== null && xlmUsdPrice !== null && (
-                <div className="mt-1 text-[11px] text-slate-400">
-                  ETH ${ethUsdPrice.toLocaleString(undefined, { maximumFractionDigits: 2 })}
-                  <span className="mx-1.5 text-slate-600">·</span>
-                  XLM ${xlmUsdPrice.toLocaleString(undefined, { maximumFractionDigits: 4 })}
-                  <span className="mx-1.5 text-slate-600">·</span>
-                  via relayer (CoinGecko, 15s SWR)
-                </div>
-              )}
-              {priceSource === 'fallback' && (
-                <div className="mt-1 text-[11px] text-indigo-200/80">
-                  Live price feed unreachable. Final swap amount will use the relayer's price at execution time and may differ.
-                </div>
-              )}
-          </div>
+          <PriceRatePanel
+            rate={priceRate.rate}
+            ethUsd={priceRate.ethUsd}
+            xlmUsd={priceRate.xlmUsd}
+            priceSource={priceRate.priceSource}
+            freshness={priceRate.freshness}
+            lastUpdated={priceRate.lastUpdated}
+            isRefreshing={priceRate.isRefreshing}
+            error={priceRate.error}
+            onRefresh={() => void priceRate.refresh()}
+          />
           
           {/* Status Message */}
           {statusMessage && (
@@ -1744,9 +1657,10 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
         </form>
       )}
 
-      {showRefundDialog && order?.src?.orderId && ethAddress && (
+      {showRefundDialog && canActOnOrder && order.src?.orderId && ethAddress && (
         <RefundDialog
           userAddress={ethAddress as Address}
+          coordinatorOrderId={order.id}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}
           amountWei={order.src.amount ?? '0'}

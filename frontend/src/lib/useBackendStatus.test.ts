@@ -1,14 +1,25 @@
 import { act, renderHook } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
+import { MAX_CHECK_HISTORY } from './backendDiagnostics';
 import { useBackendStatus } from './useBackendStatus';
 
-interface Deferred<T> {
-  promise: Promise<T>;
-  resolve: (value: T) => void;
-  reject: (reason: unknown) => void;
+const T0 = new Date('2026-12-21T10:00:00.000Z');
+
+type Net = 'testnet' | 'mainnet';
+
+// Every check counts at once here; the timed model is covered in
+// useBackendStatus.health.test.ts.
+const IMMEDIATE = { thresholds: { failureThreshold: 1, recoveryThreshold: 1, probeCooldownMs: 0 } };
+
+function healthy(): Response {
+  return { ok: true, status: 200, json: async () => ({ status: 'ok' }) } as unknown as Response;
 }
 
-function deferred<T>(): Deferred<T> {
+function httpError(status: number): Response {
+  return { ok: false, status, json: async () => ({}) } as unknown as Response;
+}
+
+function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
   const promise = new Promise<T>((res, rej) => {
@@ -18,289 +29,314 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function okResponse(body: unknown = { status: 'ok' }): Response {
-  return {
-    ok: true,
-    status: 200,
-    json: async () => body,
-  } as Response;
-}
-
-function errorResponse(status = 503): Response {
-  return {
-    ok: false,
-    status,
-    json: async () => ({}),
-  } as Response;
-}
-
-interface FetchCall {
-  url: string;
-  signal: AbortSignal;
-  resolve: (response: Response) => void;
-}
-
-function installFetch() {
-  const calls: FetchCall[] = [];
-  const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-    const pending = deferred<Response>();
-    const signal = init?.signal as AbortSignal | undefined;
-    signal?.addEventListener('abort', () => {
-      pending.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+/** A fetch that never answers and rejects the way a browser does when aborted. */
+function hangingFetch(_url: string, init?: RequestInit): Promise<Response> {
+  return new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => {
+      reject(Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }));
     });
-    calls.push({ url: String(input), signal: signal as AbortSignal, resolve: pending.resolve });
-    return pending.promise;
   });
+}
+
+const fetchMock = vi.fn();
+
+const flush = () =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+/** Start a manual retry and let its promises settle. */
+const retry = (result: { current: { retry: () => void } }) =>
+  act(async () => {
+    result.current.retry();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+
+const advance = (ms: number) =>
+  act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+
+function mount(initial: Net = 'testnet') {
+  return renderHook(({ network }: { network: Net }) => useBackendStatus(network, IMMEDIATE), {
+    initialProps: { network: initial },
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
+  vi.setSystemTime(T0);
+  fetchMock.mockReset();
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, fetchMock };
-}
+});
 
-async function resolveCall(call: FetchCall, response: Response): Promise<void> {
-  await act(async () => {
-    call.resolve(response);
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-}
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
 
-const FAST_THRESHOLDS = {
-  slowResponseMs: 2_500,
-  failureThreshold: 2,
-  recoveryThreshold: 2,
-  probeCooldownMs: 0,
-};
+describe('recording checks', () => {
+  test('records the outcome, observation time and active network', async () => {
+    fetchMock.mockResolvedValue(healthy());
+    const { result } = mount('testnet');
+    await flush();
 
-describe('useBackendStatus', () => {
-  beforeEach(() => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+    expect(result.current.status).toBe('reachable');
+    expect(result.current.network).toBe('testnet');
+    expect(result.current.history).toEqual([
+      { observedAt: T0.getTime(), network: 'testnet', outcome: 'reachable', reason: 'ok' },
+    ]);
+    expect(result.current.lastChecked?.getTime()).toBe(T0.getTime());
   });
 
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
+  test('keeps only the last few checks, newest first', async () => {
+    fetchMock.mockResolvedValue(healthy());
+    const { result } = mount();
+    await flush();
+
+    for (let i = 1; i <= MAX_CHECK_HISTORY + 2; i += 1) {
+      vi.setSystemTime(T0.getTime() + i * 1000);
+      await retry(result);
+    }
+
+    const times = result.current.history.map((entry) => entry.observedAt);
+    expect(times).toHaveLength(MAX_CHECK_HISTORY);
+    expect(times[0]).toBe(T0.getTime() + (MAX_CHECK_HISTORY + 2) * 1000);
+    expect(times).toEqual([...times].sort((a, b) => b - a));
+    expect(times).not.toContain(T0.getTime());
   });
 
-  it('flaps between reachable, degraded, outage, and recovery with hysteresis', async () => {
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({ pollIntervalMs: 1_000, thresholds: FAST_THRESHOLDS }),
+  test('keeps polling and adds each poll to the history', async () => {
+    fetchMock.mockResolvedValue(healthy());
+    const { result } = mount();
+    await flush();
+
+    await advance(60_000);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.history).toHaveLength(2);
+  });
+
+  test('classifies HTTP errors and bad bodies without keeping the status or body', async () => {
+    fetchMock.mockResolvedValueOnce(httpError(503));
+    const { result } = mount();
+    await flush();
+    expect(result.current.history[0]).toMatchObject({ outcome: 'unavailable', reason: 'http-5xx' });
+
+    fetchMock.mockResolvedValueOnce(httpError(404));
+    await retry(result);
+    expect(result.current.history[0]).toMatchObject({ outcome: 'unavailable', reason: 'http-4xx' });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'down', detail: 'db password is hunter2' }),
+    });
+    await retry(result);
+    expect(result.current.history[0]).toMatchObject({ outcome: 'degraded', reason: 'unexpected-body' });
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => {
+        throw new SyntaxError('Unexpected token < in JSON');
+      },
+    });
+    await retry(result);
+    expect(result.current.history[0]).toMatchObject({ outcome: 'degraded', reason: 'unexpected-body' });
+
+    const stored = JSON.stringify(result.current.history);
+    expect(stored).not.toMatch(/hunter2|503|404|Unexpected token/);
+  });
+
+  test('stores no URL, address or raw error text from a failed request', async () => {
+    fetchMock.mockRejectedValue(
+      new Error(
+        'connect ECONNREFUSED https://coordinator.internal/health GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW 0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef',
+      ),
     );
+    const { result } = mount();
+    await flush();
 
-    expect(calls).toHaveLength(1);
+    expect(result.current.history).toEqual([
+      { observedAt: T0.getTime(), network: 'testnet', outcome: 'unavailable', reason: 'unreachable' },
+    ]);
+    expect(JSON.stringify(result.current.history)).not.toMatch(
+      /coordinator\.internal|ECONNREFUSED|GABCDEFG|0xdead|https?:/,
+    );
+  });
+});
+
+describe('timeout and recovery', () => {
+  test('a timeout is recorded, and the next successful retry is recorded after it', async () => {
+    fetchMock.mockImplementationOnce(hangingFetch);
+    const { result } = mount();
+    await flush();
     expect(result.current.status).toBe('checking');
-    expect(result.current.isLoading).toBe(true);
 
-    await resolveCall(calls[0], okResponse());
-    expect(result.current.status).toBe('reachable');
-    expect(result.current.isReady).toBe(true);
+    await advance(5_000);
 
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    await resolveCall(calls[1], errorResponse());
-    expect(result.current.status).toBe('degraded');
-    expect(result.current.readiness).toBe('ready');
-
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    await resolveCall(calls[2], errorResponse());
     expect(result.current.status).toBe('unavailable');
-    expect(result.current.readiness).toBe('down');
+    expect(result.current.errorMessage).toBe('Connection timed out');
+    expect(result.current.history).toMatchObject([{ outcome: 'unavailable', reason: 'timeout' }]);
 
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    await resolveCall(calls[3], okResponse());
-    expect(result.current.status).toBe('unavailable');
-    expect(result.current.consecutiveSuccesses).toBe(1);
+    vi.setSystemTime(T0.getTime() + 20_000);
+    fetchMock.mockResolvedValueOnce(healthy());
+    await retry(result);
 
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    await resolveCall(calls[4], okResponse());
     expect(result.current.status).toBe('reachable');
-    expect(result.current.consecutiveSuccesses).toBe(2);
+    expect(result.current.errorMessage).toBeNull();
+    expect(result.current.history.map((entry) => `${entry.outcome}/${entry.reason}`)).toEqual([
+      'reachable/ok',
+      'unavailable/timeout',
+    ]);
+  });
+});
+
+describe('network changes', () => {
+  test('switching network clears the history and records the new network', async () => {
+    fetchMock.mockResolvedValue(healthy());
+    const { result, rerender } = mount('testnet');
+    await flush();
+    await retry(result);
+    expect(result.current.history).toHaveLength(2);
+
+    rerender({ network: 'mainnet' });
+    // Immediately after the switch nothing from testnet is visible.
+    expect(result.current.network).toBe('mainnet');
+    expect(result.current.history).toEqual([]);
+    await flush();
+
+    expect(result.current.history).toHaveLength(1);
+    expect(result.current.history[0].network).toBe('mainnet');
   });
 
-  it('marks the browser offline immediately and re-probes when it comes back', async () => {
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({ pollIntervalMs: 1_000, thresholds: FAST_THRESHOLDS }),
-    );
+  test('a retry still in flight when the network switches cannot enter the new history', async () => {
+    const first = deferred<Response>();
+    fetchMock.mockResolvedValueOnce(healthy()); // initial check, testnet
+    const { result, rerender } = mount('testnet');
+    await flush();
 
-    await resolveCall(calls[0], okResponse());
-    expect(result.current.status).toBe('reachable');
+    fetchMock.mockReturnValueOnce(first.promise); // the retry that will be overtaken
+    await retry(result);
+    const retrySignal = (fetchMock.mock.calls[1][1] as RequestInit).signal as AbortSignal;
 
-    act(() => {
-      window.dispatchEvent(new Event('offline'));
-    });
-    expect(result.current.status).toBe('unavailable');
-    expect(result.current.readiness).toBe('down');
-    expect(result.current.probeFeedback).toMatch(/offline/i);
+    fetchMock.mockResolvedValueOnce(httpError(500)); // first check on mainnet
+    rerender({ network: 'mainnet' });
+    await flush();
+    expect(retrySignal.aborted).toBe(true);
+    expect(result.current.history).toMatchObject([{ network: 'mainnet', reason: 'http-5xx' }]);
 
-    act(() => {
-      window.dispatchEvent(new Event('online'));
-    });
-    expect(calls).toHaveLength(2);
-
-    await resolveCall(calls[1], okResponse());
-    expect(result.current.status).toBe('unavailable');
-
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    await resolveCall(calls[2], okResponse());
-    expect(result.current.status).toBe('reachable');
-  });
-
-  it('cancels an in-flight probe when the network changes', async () => {
-    const { calls } = installFetch();
-    renderHook(() => useBackendStatus({ pollIntervalMs: 1_000, thresholds: FAST_THRESHOLDS }));
-
-    expect(calls[0].signal.aborted).toBe(false);
-    act(() => {
-      window.dispatchEvent(new Event('offline'));
-    });
-
-    expect(calls[0].signal.aborted).toBe(true);
+    // The old retry now succeeds. It must not show up, or change the status.
     await act(async () => {
-      await Promise.resolve();
+      first.resolve(healthy());
+      await vi.advanceTimersByTimeAsync(0);
     });
+
+    expect(result.current.status).toBe('unavailable');
+    expect(result.current.history).toHaveLength(1);
+    expect(result.current.history[0]).toMatchObject({ network: 'mainnet', outcome: 'unavailable' });
   });
 
-  it('cancels a superseded probe and ignores its late response', async () => {
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({ pollIntervalMs: 1_000, thresholds: FAST_THRESHOLDS }),
-    );
+  test('a late failure from the previous network is ignored too', async () => {
+    const late = deferred<Response>();
+    fetchMock.mockReturnValueOnce(late.promise);
+    const { result, rerender } = mount('testnet');
+    await flush();
 
-    await resolveCall(calls[0], okResponse());
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
-    expect(calls).toHaveLength(2);
+    fetchMock.mockResolvedValueOnce(healthy());
+    rerender({ network: 'mainnet' });
+    await flush();
 
-    act(() => {
-      void result.current.probe();
-    });
-    expect(calls).toHaveLength(3);
-    expect(calls[1].signal.aborted).toBe(true);
-
-    await resolveCall(calls[2], okResponse());
-    expect(result.current.status).toBe('reachable');
-
-    await resolveCall(calls[1], errorResponse());
-    expect(result.current.status).toBe('reachable');
-    expect(result.current.consecutiveFailures).toBe(0);
-  });
-
-  it('enforces the manual probe cooldown with accessible feedback', async () => {
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({
-        pollIntervalMs: 60_000,
-        thresholds: { ...FAST_THRESHOLDS, probeCooldownMs: 5_000 },
-      }),
-    );
-
-    await resolveCall(calls[0], okResponse());
-    expect(result.current.probeCooldownRemainingMs).toBeGreaterThan(0);
-
-    act(() => {
-      void result.current.probe();
-    });
-    expect(calls).toHaveLength(1);
-    expect(result.current.probeFeedback).toMatch(/Please wait 5s/);
-
-    act(() => {
-      vi.advanceTimersByTime(5_000);
-    });
-    expect(result.current.probeCooldownRemainingMs).toBe(0);
-
-    act(() => {
-      void result.current.probe();
-    });
-    expect(calls).toHaveLength(2);
-  });
-
-  it('reports slow responses separately from outages', async () => {
-    let nowMs = 1_000;
-    const clock = () => nowMs;
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({
-        pollIntervalMs: 60_000,
-        now: clock,
-        thresholds: { ...FAST_THRESHOLDS, slowResponseMs: 1_000 },
-      }),
-    );
-
-    nowMs = 3_000;
-    await resolveCall(calls[0], okResponse());
-
-    expect(result.current.status).toBe('slow');
-    expect(result.current.readiness).toBe('ready');
-    expect(result.current.isReady).toBe(true);
-  });
-
-  it('shows observation age that keeps moving without new probes', async () => {
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({ pollIntervalMs: 60_000, thresholds: FAST_THRESHOLDS }),
-    );
-
-    await resolveCall(calls[0], okResponse());
-    expect(result.current.observationAgeMs).toBe(0);
-
-    act(() => {
-      vi.advanceTimersByTime(5_000);
-    });
-    expect(result.current.observationAgeMs).toBe(5_000);
-    expect(calls).toHaveLength(1);
-  });
-
-  it('turns a timed-out probe into a failure and clears the timer', async () => {
-    const { calls } = installFetch();
-    const { result } = renderHook(() =>
-      useBackendStatus({ pollIntervalMs: 60_000, requestTimeoutMs: 2_000, thresholds: FAST_THRESHOLDS }),
-    );
-
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
     await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
+      late.reject(new Error('socket hang up'));
+      await vi.advanceTimersByTimeAsync(0);
     });
 
-    expect(calls[0].signal.aborted).toBe(true);
-    expect(result.current.status).toBe('degraded');
-    expect(result.current.message).toBe('Connection timed out');
+    expect(result.current.status).toBe('reachable');
+    expect(result.current.history).toHaveLength(1);
+    expect(result.current.history[0].network).toBe('mainnet');
   });
 
-  it('only probes the health endpoint, never an order or transfer route', async () => {
-    const { calls } = installFetch();
-    renderHook(() => useBackendStatus({ pollIntervalMs: 1_000, thresholds: FAST_THRESHOLDS }));
+  test('a timeout that was started on the previous network does not fire into the new one', async () => {
+    fetchMock.mockImplementationOnce(hangingFetch);
+    const { result, rerender } = mount('testnet');
+    await flush();
 
-    expect(calls[0].url.endsWith('/health')).toBe(true);
-    expect(calls.some((call) => /\/orders?(\/|$|\?)/i.test(call.url))).toBe(false);
+    fetchMock.mockResolvedValueOnce(healthy());
+    rerender({ network: 'mainnet' });
+    await flush();
+
+    await advance(10_000);
+
+    expect(result.current.history.map((entry) => entry.reason)).toEqual(['ok']);
   });
 
-  it('clears polling and aborts in-flight work on unmount', async () => {
-    const { calls } = installFetch();
-    const { unmount } = renderHook(() =>
-      useBackendStatus({ pollIntervalMs: 1_000, thresholds: FAST_THRESHOLDS }),
-    );
+  test('switching away and straight back before any new check finishes does not bring old entries back', async () => {
+    fetchMock.mockResolvedValue(healthy());
+    const { result, rerender } = mount('testnet');
+    await flush();
+    await retry(result);
+    expect(result.current.history).toHaveLength(2);
 
+    // Neither switch lets its check finish before the next one.
+    fetchMock.mockReturnValue(new Promise<Response>(() => {}));
+    rerender({ network: 'mainnet' });
+    rerender({ network: 'testnet' });
+
+    expect(result.current.network).toBe('testnet');
+    expect(result.current.history).toEqual([]);
+
+    fetchMock.mockResolvedValue(healthy());
+    await retry(result);
+    expect(result.current.history).toHaveLength(1);
+  });
+
+  test('switching back starts from an empty history again', async () => {
+    fetchMock.mockResolvedValue(healthy());
+    const { result, rerender } = mount('testnet');
+    await flush();
+    rerender({ network: 'mainnet' });
+    await flush();
+    rerender({ network: 'testnet' });
+    expect(result.current.history).toEqual([]);
+    await flush();
+    expect(result.current.history).toHaveLength(1);
+  });
+});
+
+describe('overlapping checks', () => {
+  test('an older check that finishes after a newer one is ignored', async () => {
+    const older = deferred<Response>();
+    fetchMock.mockReturnValueOnce(older.promise);
+    const { result } = mount();
+    await flush();
+
+    fetchMock.mockResolvedValueOnce(healthy());
+    await retry(result);
+    expect(result.current.status).toBe('reachable');
+
+    await act(async () => {
+      older.resolve(httpError(500));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.status).toBe('reachable');
+    expect(result.current.history).toHaveLength(1);
+  });
+
+  test('a check that finishes after unmount is dropped quietly', async () => {
+    const pending = deferred<Response>();
+    fetchMock.mockReturnValueOnce(pending.promise);
+    const { result, unmount } = mount();
+    await flush();
     unmount();
 
-    expect(calls[0].signal.aborted).toBe(true);
-
-    act(() => {
-      vi.advanceTimersByTime(10_000);
+    await act(async () => {
+      pending.resolve(healthy());
+      await vi.advanceTimersByTimeAsync(0);
     });
-    expect(calls).toHaveLength(1);
+
+    expect(result.current.history).toEqual([]);
   });
 });

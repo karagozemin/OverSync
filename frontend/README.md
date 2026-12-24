@@ -13,7 +13,7 @@ pnpm --filter @oversync/frontend exec tsc --noEmit
 ## Backend status health model
 
 `src/lib/backendHealth.ts` is a pure timed state machine and
-`src/lib/useBackendStatus.ts` wires it to `/health`. It separates a slow
+`src/lib/useBackendStatus.ts` wires it to `/api/health`. It separates a slow
 response from an outage, requires two consecutive failures before reporting an
 outage, requires two consecutive successes before clearing one, shows the age
 of the last observation, and bounds manual probes with a cooldown. The full

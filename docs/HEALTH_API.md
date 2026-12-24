@@ -102,7 +102,9 @@ The hook also:
 - aborts a probe that is superseded by a manual probe, an `online`/`offline`
   transition, or unmount;
 - marks the browser offline immediately, then re-probes when it comes back;
-- never calls an order or transfer route from a health probe.
+- never calls an order or transfer route from a health probe;
+- keeps the last few raw check outcomes per network for the **Details** view, and
+  starts over when the app network changes.
 
 ### Reproducible example
 
