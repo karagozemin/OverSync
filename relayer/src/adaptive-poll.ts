@@ -7,6 +7,16 @@
  * not hit the chain — it just keeps the loop ready so a new order is picked
  * up within one active window.
  *
+ * The loop has explicit states:
+ * - `stopped`: no timer, no future work.
+ * - `scheduled`: exactly one timer is pending.
+ * - `running`: a tick is in flight; no timer exists.
+ *
+ * A `wake()` that arrives while a tick is running is coalesced into one
+ * pending follow-up check. After repeated failures the timer uses a capped
+ * exponential backoff, and a pending wake waits for that delay instead of
+ * starting a tight retry loop.
+ *
  * Health counters (issue #570): bounded counters and durations are kept per
  * wake reason (`initial`, `timer`, `wake`). A read-only snapshot is available
  * through `getSnapshot()`. The snapshot contains no visitor or order
@@ -14,6 +24,8 @@
  */
 
 import type { AdaptivePollSnapshot, WakeReason, WakeReasonStats } from './types.js';
+
+export type AdaptivePollState = 'stopped' | 'scheduled' | 'running';
 
 export interface AdaptivePollOptions {
   label: string;
@@ -28,8 +40,12 @@ export interface AdaptivePollOptions {
    * Typically wired to `hasRecentVisitor()`.
    */
   isAttentive?: () => boolean;
+  /** Initial delay after a failed tick. Doubles per consecutive failure. */
+  failureBackoffMs?: number;
+  /** Upper bound for the failure backoff delay. */
+  maxBackoffMs?: number;
   tick: () => Promise<void>;
-  /** Injectable millisecond clock. Defaults to `Date.now`. */
+  /** Injectable millisecond clock for the health counters. Defaults to `Date.now`. */
   now?: () => number;
 }
 
@@ -37,6 +53,8 @@ export interface AdaptivePollHandle {
   stop(): void;
   /** Run a check immediately (e.g. visitor ping or new order). */
   wake(): void;
+  /** Current loop state (useful for observability and tests). */
+  getState(): AdaptivePollState;
   /** Read-only health snapshot. Mutating it does not change poll state. */
   getSnapshot(): AdaptivePollSnapshot;
 }
@@ -60,16 +78,22 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
     idleIntervalMs = 120_000,
     isActive,
     isAttentive = () => false,
+    failureBackoffMs = activeIntervalMs,
+    maxBackoffMs = Math.max(60_000, activeIntervalMs, idleIntervalMs),
     tick,
     now = () => Date.now(),
   } = options;
-  let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let timerReason: WakeReason | null = null;
-  let generation = 0;
-  let running = false;
-  let pendingWake = false;
 
+  const initialBackoffMs = Math.max(1, failureBackoffMs);
+  const backoffCapMs = Math.max(initialBackoffMs, maxBackoffMs);
+
+  let state: AdaptivePollState = 'scheduled';
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let pendingWake = false;
+  let consecutiveFailures = 0;
+  let backoffUntil = 0;
+
+  let timerReason: WakeReason | null = null;
   let wakeRequests = 0;
   let coalescedWakes = 0;
   let timerCancellations = 0;
@@ -84,38 +108,53 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
     wake: emptyReasonStats(),
   };
 
-  const cancelTimer = (): boolean => {
-    if (timer === null) return false;
+  const getState = (): AdaptivePollState => state;
+
+  /** Clears the pending timer. Returns whether there was one. */
+  const clearTimer = (): boolean => {
+    if (!timer) return false;
     clearTimeout(timer);
     timer = null;
     timerReason = null;
-    generation += 1;
     return true;
   };
 
   const schedule = (delayMs: number, reason: WakeReason) => {
-    if (stopped) return;
-    const myGeneration = ++generation;
+    if (state === 'stopped') return;
+    // Invariant: at most one timer is active at any time.
+    clearTimer();
+    state = 'scheduled';
     timerReason = reason;
     timer = setTimeout(() => {
-      if (myGeneration !== generation || stopped) return;
       timer = null;
       timerReason = null;
       void run(reason);
-    }, delayMs);
+    }, Math.max(0, delayMs));
+  };
+
+  const nextFailureDelay = () => {
+    const exponent = Math.min(consecutiveFailures - 1, 30);
+    return Math.min(initialBackoffMs * 2 ** exponent, backoffCapMs);
   };
 
   const run = async (reason: WakeReason): Promise<void> => {
-    if (stopped || running) return;
-    running = true;
-    pendingWake = false;
+    if (state !== 'scheduled') return;
+    clearTimer();
+    state = 'running';
+
     const bucket = byWakeReason[reason];
     bucket.runs += 1;
     lastWakeReason = reason;
     const startedAt = now();
-    const active = isActive();
-    const attentive = isAttentive();
+
+    let active = false;
+    let attentive = false;
+    let failed = false;
+
     try {
+      // Active-work check before any RPC.
+      active = isActive();
+      attentive = isAttentive();
       if (active) {
         bucket.ticks += 1;
         await tick();
@@ -123,6 +162,7 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
         bucket.skipped += 1;
       }
     } catch (err: any) {
+      failed = true;
       bucket.errors += 1;
       console.warn(`[${label}] poll tick failed:`, err?.shortMessage ?? err?.message ?? err);
     } finally {
@@ -135,17 +175,30 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
       lastTickDurationMs = duration;
       totalTickDurationMs += duration;
 
-      running = false;
-      if (stopped) {
-        timer = null;
-        timerReason = null;
-        return;
-      }
-      if (pendingWake) {
+      // A stop() during the tick suppresses any rescheduling.
+      if (getState() !== 'stopped') {
+        // A wake during the tick is consumed by the follow-up scheduled here.
+        const hadPendingWake = pendingWake;
         pendingWake = false;
-        schedule(0, 'wake');
-      } else {
-        schedule(active || attentive ? activeIntervalMs : idleIntervalMs, 'timer');
+
+        if (failed) {
+          consecutiveFailures += 1;
+          const delay = nextFailureDelay();
+          backoffUntil = Date.now() + delay;
+          console.warn(
+            `[${label}] backing off for ${delay}ms after ${consecutiveFailures} consecutive failure(s)`
+          );
+          schedule(delay, hadPendingWake ? 'wake' : 'timer');
+        } else {
+          consecutiveFailures = 0;
+          backoffUntil = 0;
+          if (hadPendingWake) {
+            // Follow-up check for the coalesced wake, without waiting a full interval.
+            schedule(0, 'wake');
+          } else {
+            schedule(active || attentive ? activeIntervalMs : idleIntervalMs, 'timer');
+          }
+        }
       }
     }
   };
@@ -157,34 +210,38 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
 
   return {
     stop() {
-      if (stopped) return;
-      stopped = true;
+      state = 'stopped';
       pendingWake = false;
-      if (cancelTimer()) timerCancellations += 1;
+      if (clearTimer()) timerCancellations += 1;
     },
     wake() {
-      if (stopped) return;
+      if (state === 'stopped') return;
       wakeRequests += 1;
-      if (running) {
-        // Coalesce into one immediate follow-up run after the current tick.
+      if (state === 'running') {
+        // Coalesce wake calls during an active tick into one pending check.
         pendingWake = true;
         coalescedWakes += 1;
         return;
       }
-      if (timer !== null && timerReason === 'wake') {
-        // An immediate wake is already queued; do not reset anything.
+      if (timer && timerReason === 'wake') {
+        // A wake is already queued (immediately, or behind the failure delay).
         coalescedWakes += 1;
         return;
       }
-      if (cancelTimer()) timerCancellations += 1;
+      if (clearTimer()) timerCancellations += 1;
+      // While backing off, a wake respects the remaining failure delay.
+      if (consecutiveFailures > 0) {
+        schedule(Math.max(0, backoffUntil - Date.now()), 'wake');
+        return;
+      }
       schedule(0, 'wake');
     },
+    getState,
     getSnapshot(): AdaptivePollSnapshot {
-      const copy = (stats: WakeReasonStats): WakeReasonStats => ({ ...stats });
       return {
         label,
-        stopped,
-        running,
+        stopped: state === 'stopped',
+        running: state === 'running',
         pendingWake,
         activeIntervalMs,
         idleIntervalMs,
@@ -196,9 +253,9 @@ export function startAdaptivePoll(options: AdaptivePollOptions): AdaptivePollHan
         lastTickDurationMs,
         totalTickDurationMs,
         byWakeReason: {
-          initial: copy(byWakeReason.initial),
-          timer: copy(byWakeReason.timer),
-          wake: copy(byWakeReason.wake),
+          initial: { ...byWakeReason.initial },
+          timer: { ...byWakeReason.timer },
+          wake: { ...byWakeReason.wake },
         },
       };
     },

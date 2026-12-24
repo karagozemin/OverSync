@@ -5,7 +5,6 @@ import RefundDialog from '../features/refund/RefundDialog';
 import CopyableIdentifier from './CopyableIdentifier';
 import OrderStaleBanner from './OrderStaleBanner';
 import HtlcReceiptCard from './HtlcReceiptCard';
-import SafeExternalLink from './SafeExternalLink';
 import { classifyOrderFreshness } from '../lib/orderFreshness';
 import { buildHtlcReceipt } from '../lib/parseHtlcReceipt';
 import {
@@ -14,17 +13,31 @@ import {
   historyErrorFromResponse,
   isWithinDateRange,
   localDateRangeToUnix,
-  mergeHistoryPage,
   readHistoryPage,
 } from '../lib/orderHistoryCursor';
 import type { Address } from 'viem';
 import HtlcTimeline from './HtlcTimeline';
+import PinToggle from './PinToggle';
+import PinnedTransfers from './PinnedTransfers';
+import { useTransferBookmarks } from '../hooks/useTransferBookmarks';
+import { resolveBookmarks } from '../lib/transferBookmarks';
+import HistorySummaryPanel from './HistorySummaryPanel';
+import {
+  acceptHistoryPage,
+  historyScopeKey,
+  resetHistory,
+  type LoadedHistory,
+} from '../lib/historySummary';
 import {
   isRealHash,
   isRealTransaction,
   mapCoordinatorOrderToTransaction,
-  type Transaction,
+  mergeTransactions,
 } from '../lib/orderRecovery';
+import {
+  historyTransaction,
+  type Transaction,
+} from '../lib/receiptHistory';
 
 interface TransactionHistoryProps {
   ethAddress?: string;
@@ -65,10 +78,29 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // from the fetch callback's closure would fold into a stale list.
   const transactionsRef = useRef<Transaction[]>([]);
 
+  // The summary covers only orders loaded from the coordinator for the current
+  // wallet and network. A change of either empties it, and a page that resolves
+  // for an earlier scope is dropped by `acceptHistoryPage`.
+  const scopeKey = historyScopeKey({
+    ethAddress,
+    stellarAddress,
+    network: isTestnet() ? 'testnet' : 'mainnet',
+  });
+  const [loaded, setLoaded] = useState<LoadedHistory>(() => resetHistory(scopeKey));
+
   const commitTransactions = useCallback((next: Transaction[]) => {
     transactionsRef.current = next;
     setTransactions(next);
   }, []);
+
+  // Pins are public order ids scoped to this account and network. They resolve against every loaded
+  // row, so the list filter and paging never hide a pinned transfer.
+  const bookmarks = useTransferBookmarks({
+    network: isTestnet() ? 'testnet' : 'mainnet',
+    ethAddress,
+    stellarAddress,
+  });
+  const pinnedRows = resolveBookmarks(bookmarks.ids, transactions);
 
   const isTxExpanded = (tx: Transaction): boolean => {
     if (expandedTxIds.has(tx.id + '_hidden')) {
@@ -120,6 +152,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
    * read from state so the value used is always the one this request is for.
    */
   const fetchHistoryPage = useCallback(async (cursor: string | null, seedFromCache: boolean) => {
+    const requestScope = scopeKey;
     const parsed = localDateRangeToUnix({ fromDate, toDate });
     const range = parsed.error ? null : parsed.range;
     if (!ethAddress && !stellarAddress) {
@@ -133,10 +166,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     const seq = ++requestSeqRef.current;
     setIsLoading(true);
     try {
+      const network = isTestnet() ? 'testnet' : 'mainnet';
       const query = buildHistoryQuery({
         ethAddress,
         stellarAddress,
-        network: isTestnet() ? 'testnet' : 'mainnet',
+        network,
         limit: HISTORY_PAGE_SIZE,
         cursor,
         from: range?.from ?? null,
@@ -149,32 +183,47 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       if (!res.ok) throw historyErrorFromResponse(res.status, body);
 
       const page = readHistoryPage(body);
+      const local = loadFromStorage();
+      const saved = new Map(local.map(tx => [tx.id, tx]));
       const remote: Transaction[] = page.orders
-        .map(mapCoordinatorOrderToTransaction)
+        .map((order) => ({
+          // Refund metadata the coordinator knows comes first; exact amounts and
+          // the fields saved locally for the same order take precedence.
+          ...Object.fromEntries(
+            Object.entries(mapCoordinatorOrderToTransaction(order)).filter(([, value]) => value != null)
+          ),
+          ...historyTransaction(order, network, saved.get((order as { id: string }).id)),
+          coordinatorOrderId: (order as { id: string }).id,
+        }))
         .filter(isRealTransaction);
       if (seq !== requestSeqRef.current) return;
 
-      // Keyed by order id, so a row that shifted between pages shows up once.
+      // Merge repeated orders and reconcile local entries by their on-chain identifiers.
       // Earlier pages stay on the list: a page is added, never swapped in.
-      const local = loadFromStorage();
       const localInRange = filterTransactionsByDateRange(local, range);
       const base = seedFromCache
-        ? mergeHistoryPage<Transaction>(transactionsRef.current, localInRange)
+        ? mergeTransactions(transactionsRef.current, localInRange)
         : transactionsRef.current;
-      const merged = mergeHistoryPage<Transaction>(base, remote)
-        .filter((tx) => isWithinDateRange(tx.timestamp, range))
-        .sort((a, b) => b.timestamp - a.timestamp);
+      const merged = mergeTransactions(base, remote).filter((tx) =>
+        isWithinDateRange(tx.timestamp, range)
+      );
       try {
         // Persist the full cache, not the filtered view: entries outside the
         // selected range must survive a filtered fetch.
-        const persisted = mergeHistoryPage<Transaction>(local, remote).sort(
-          (a, b) => b.timestamp - a.timestamp
-        );
+        const persisted = mergeTransactions(local, remote);
         localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
       } catch (err) {
         console.warn('Could not persist transactions:', err);
       }
       commitTransactions(merged);
+      setLoaded((prev) =>
+        acceptHistoryPage(prev, {
+          scope: requestScope,
+          orders: remote,
+          hasMore: page.nextCursor !== null,
+          replace: cursor === null,
+        })
+      );
       setNextCursor(page.nextCursor);
       setHistoryError(null);
     } catch (err) {
@@ -192,7 +241,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     } finally {
       if (seq === requestSeqRef.current) setIsLoading(false);
     }
-  }, [ethAddress, stellarAddress, fromDate, toDate, loadFromStorage, commitTransactions]);
+  }, [ethAddress, stellarAddress, scopeKey, fromDate, toDate, loadFromStorage, commitTransactions]);
 
   const refreshFromCoordinator = useCallback(
     () => fetchHistoryPage(null, true),
@@ -205,6 +254,10 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   }, [fetchHistoryPage, nextCursor]);
 
   const parsedRange = localDateRangeToUnix({ fromDate, toDate });
+
+  useEffect(() => {
+    setLoaded((prev) => (prev.scope === scopeKey ? prev : resetHistory(scopeKey)));
+  }, [scopeKey]);
 
   useEffect(() => {
     // Discard any in-flight response from the previous filter, then reset the
@@ -492,6 +545,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         </div>
       )}
 
+      <HistorySummaryPanel orders={loaded.orders} hasMore={loaded.hasMore} />
+
       <div className="mb-4 flex shrink-0 gap-2 overflow-x-auto pb-1">
         {[
           { key: 'all', label: 'All' },
@@ -512,6 +567,14 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           </button>
         ))}
       </div>
+
+      <PinnedTransfers
+        pinned={pinnedRows}
+        onUnpin={bookmarks.unpin}
+        persistent={bookmarks.persistent}
+        notice={bookmarks.notice}
+        formatAge={formatTime}
+      />
 
       <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain pr-1">
         {filteredTransactions.length === 0 ? (
@@ -555,15 +618,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                 <div className="flex flex-wrap items-center gap-1.5">
                   {tx.ethTxHash && isRealHash(tx.ethTxHash) && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getEtherscanUrl(tx.ethTxHash)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Etherscan"
                       >
                         <img src="/images/eth.png" alt="ETH" className="h-3.5 w-3.5" />
                         <span>Etherscan</span>
                         <ExternalLink className="h-3 w-3 opacity-70" />
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.ethTxHash}
                         hideDisplay
@@ -573,15 +638,17 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.stellarTxHash && isRealHash(tx.stellarTxHash) && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getStellarExplorerUrl(tx.stellarTxHash)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.045] px-2.5 py-1 text-[11px] font-semibold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
                         title="View on Stellar Expert"
                       >
                         <img src="/images/xlm.png" alt="XLM" className="h-3.5 w-3.5" />
                         <span>Stellar Expert</span>
                         <ExternalLink className="h-3.5 w-3.5 opacity-70" />
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.stellarTxHash}
                         hideDisplay
@@ -607,7 +674,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
                   <div className="rounded-xl border border-white/10 bg-black/10 p-3 text-center">
                     <div className="text-white font-medium">
-                      {tx.estimatedAmount} {tx.toToken}
+                      {tx.estimatedAmount || '—'} {tx.toToken}
                     </div>
                     <div className="text-xs text-slate-400">
                       {tx.toNetwork}
@@ -627,6 +694,13 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   />
                 </div>
                 <div className="flex items-center gap-2">
+                  {(ethAddress || stellarAddress) && (
+                    <PinToggle
+                      orderId={tx.id}
+                      pinned={bookmarks.isPinned(tx.id)}
+                      onToggle={(id, pinned) => (pinned ? bookmarks.unpin(id) : bookmarks.pin(id))}
+                    />
+                  )}
                   {isTestnetTx(tx) && (
                     <button
                       onClick={() => toggleExpandTx(tx.id, tx.status === 'pending')}
@@ -652,8 +726,10 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   )}
                   {tx.refundTxHash && (
                     <div className="flex items-center gap-1">
-                      <SafeExternalLink
+                      <a
                         href={getRefundExplorerUrl(tx)}
+                        target="_blank"
+                        rel="noopener noreferrer"
                         className="flex items-center gap-1.5 rounded-full border border-emerald-400/30 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-300 transition-colors hover:bg-emerald-500/25"
                         title={`Refund settled on ${getRefundNetworkLabel(tx)}. Click to view the refund transaction.`}
                       >
@@ -665,7 +741,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                           className="h-3.5 w-3.5"
                         />
                         <span>{getRefundNetworkLabel(tx)}</span>
-                      </SafeExternalLink>
+                      </a>
                       <CopyableIdentifier
                         value={tx.refundTxHash}
                         hideDisplay
@@ -717,7 +793,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                     amount: tx.amount,
                     fromToken: tx.fromToken,
                     toToken: tx.toToken,
-                    estimatedAmount: tx.estimatedAmount,
+                    estimatedAmount: tx.estimatedAmount || '—',
+                    destinationNetwork: tx.toNetwork,
+                    savedEstimate: tx.estimatedAmount ? {
+                      orderId: tx.onChainOrderId || tx.id,
+                      asset: tx.toToken,
+                      network: tx.toNetwork,
+                      amount: tx.estimatedAmount,
+                    } : null,
+                    recordedAmount: tx.recordedAmount ?? null,
                     status: tx.status,
                     ethTxHash: tx.ethTxHash,
                     stellarTxHash: tx.stellarTxHash,

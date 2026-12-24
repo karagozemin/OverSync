@@ -3,6 +3,9 @@ import { Command } from "commander";
 import { runCommand } from "./commands/run.js";
 import { registerCommand, statusCommand, unregisterCommand } from "./commands/register.js";
 import { readinessCommand } from "./commands/readiness.js";
+import { readinessHistoryCommand } from "./commands/readiness-history.js";
+import { sourceOrderFixtureCommand } from "./commands/source-order-fixture.js";
+import { planFixturesCommand } from "./commands/plan-fixtures.js";
 
 const program = new Command();
 
@@ -67,11 +70,77 @@ program
       "and detects the resolver's EVM/Stellar addresses without printing private keys. " +
       "Exits non-zero when required config is missing. No transactions are submitted."
   )
-  .action(async () => {
-    const code = await readinessCommand();
+  .option("--json", "Emit a timestamped JSON report")
+  .action(async (options: { json?: boolean }) => {
+    const code = await readinessCommand({ json: Boolean(options.json) });
     process.exit(code);
   });
 
+program
+  .command("readiness-history")
+  .description("Summarize bounded local readiness reports by network and check.")
+  .argument("<directory>", "Directory containing timestamped readiness JSON reports")
+  .option("--json", "Emit a JSON summary")
+  .action(async (directory: string, options: { json?: boolean }) => {
+    const code = await readinessHistoryCommand(directory, {
+      json: Boolean(options.json)
+    });
+    process.exit(code);
+  });
+
+program
+  .command("source-order")
+  .description("Reconstruct a normalized source order from a local tagged fixture.")
+  .argument("<fixture>", "Path to a JSON fixture")
+  .option("--json", "Emit a normalized JSON summary")
+  .action(async (fixture: string, options: { json?: boolean }) => {
+    const code = await sourceOrderFixtureCommand(fixture, {
+      json: Boolean(options.json)
+    });
+    process.exit(code);
+  });
+
+program
+  .command("readiness-compare")
+  .description(
+    "Offline: compare two saved readiness JSON reports by check ID and report regressions, " +
+      "improvements, added and missing checks. Prints only IDs and statuses; makes no RPC calls."
+  )
+  .argument("<baseline>", "Path to the earlier readiness JSON report")
+  .argument("<candidate>", "Path to the later readiness JSON report")
+  .option("--json", "Emit JSON output", false)
+  .option("--fail-on-regression", "Exit with code 1 when any check regressed", false)
+  .action(async (baseline: string, candidate: string, opts: { json: boolean; failOnRegression: boolean }) => {
+    const { compareReadinessCommand } = await import("./commands/readiness-compare.js");
+    process.exit(compareReadinessCommand(baseline, candidate, opts));
+  });
+
+program
+  .command("plan-fixtures")
+  .description(
+    "Run deterministic fill-plan fixtures against the local planner adapter. " +
+      "Compares expected public outputs and exits non-zero on any mismatch. Never signs or submits."
+  )
+  .argument("<path>", "Path to a planner fixture JSON file")
+  .action((filePath: string) => {
+    process.exitCode = planFixturesCommand(filePath);
+  });
+
+program
+  .command("evaluate")
+  .description(
+    "Evaluate a bounded JSON fixture of recorded source orders against the planner at a fixed " +
+      "reference time. Fully offline: reads no wallet config, makes no RPC calls and submits nothing. " +
+      "Exits 0 when every row is accepted, 1 when any row is rejected, 2 when the fixture is unusable."
+  )
+  .argument("<fixture>", "Path to the JSON fixture (see resolver/fixtures/)")
+  .option("--json", "Emit machine-readable JSON instead of the summary", false)
+  .option("--fee-bps <bps>", "Resolver fee in basis points (default: planner default)")
+  .option("--timelock-buffer <seconds>", "Timelock buffer in seconds (default: planner default)")
+  .action(async (fixture: string, options: { json: boolean; feeBps?: string; timelockBuffer?: string }) => {
+    const { evaluateCommand } = await import("./commands/evaluate.js");
+    process.exit(evaluateCommand(fixture, options));
+  });
 
 program.parseAsync().catch((err) => {
   console.error(err);

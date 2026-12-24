@@ -1,4 +1,5 @@
-import { CheckCircle2, Clock, XCircle, Loader2, ExternalLink, Shield } from 'lucide-react';
+import { CheckCircle2, Clock, XCircle, Loader2, ExternalLink, Shield, Info, ChevronDown } from 'lucide-react';
+import { traceReachableOutcomes, type OrderStatus } from '@oversync/sdk';
 import { isTestnet } from '../config/networks';
 import SafeExternalLink from './SafeExternalLink';
 
@@ -54,6 +55,27 @@ function isObservedHash(hash?: string): boolean {
   return true;
 }
 
+const STATUS_ALIASES: Record<string, OrderStatus> = {
+  pending: 'announced',
+  announced: 'announced',
+  src_locked: 'src_locked',
+  dst_locked: 'dst_locked',
+  secret_revealed: 'secret_revealed',
+  completed: 'completed',
+  refunded: 'refunded',
+  failed: 'failed',
+  expired: 'expired',
+  cancelled: 'refunded',
+};
+
+function toOrderStatus(status: string): OrderStatus | null {
+  return STATUS_ALIASES[status] ?? null;
+}
+
+function formatStatus(status: string): string {
+  return status.replace(/_/g, ' ');
+}
+
 const getExplorerUrl = (txHash: string, chain: 'ethereum' | 'stellar'): string => {
   if (chain === 'ethereum') {
     const base = isTestnet() ? 'https://sepolia.etherscan.io' : 'https://etherscan.io';
@@ -67,6 +89,8 @@ const getExplorerUrl = (txHash: string, chain: 'ethereum' | 'stellar'): string =
 export default function HtlcTimeline({ tx }: HtlcTimelineProps) {
   const isEthToXlm = tx.direction === 'eth-to-xlm';
   const status = tx.status;
+  const machineStatus = toOrderStatus(status);
+  const reachable = machineStatus ? traceReachableOutcomes(machineStatus) : null;
 
   // Normalise status flags
   const isCompleted = status === 'completed';
@@ -297,6 +321,65 @@ export default function HtlcTimeline({ tx }: HtlcTimelineProps) {
           );
         })}
       </div>
+
+      <details className="mt-5 rounded-lg border border-dashed border-white/10 bg-white/[0.02] p-3">
+        <summary className="flex cursor-pointer list-none items-center gap-2 text-xs font-semibold text-slate-300">
+          <ChevronDown className="h-3.5 w-3.5 text-slate-500" />
+          <Info className="h-3.5 w-3.5 text-slate-400" />
+          Possible outcomes from this order state
+          <span className="ml-auto rounded-full bg-white/5 px-1.5 py-0.5 text-3xs font-medium text-slate-400">
+            Read-only explanation
+          </span>
+        </summary>
+        <div className="mt-3 space-y-3 text-xs text-slate-400">
+          <p className="text-3xs uppercase tracking-wide text-slate-500">
+            Possible steps below are not observed progress. No transaction is submitted or suggested here.
+          </p>
+          {!reachable ? (
+            <p data-testid="reachable-unknown">
+              Status &quot;{tx.status}&quot; is not recognized by the order state machine, so reachable outcomes are unknown.
+            </p>
+          ) : reachable.terminal ? (
+            <p data-testid="reachable-terminal">
+              This order is in the terminal state &quot;{formatStatus(reachable.status)}&quot;. No further transitions are possible.
+            </p>
+          ) : (
+            <ul data-testid="reachable-outcomes" className="space-y-3">
+              {reachable.outcomes.map((entry) => (
+                <li key={entry.outcome}>
+                  <div className="font-semibold text-slate-300">
+                    Possible outcome: {formatStatus(entry.outcome)}
+                  </div>
+                  <ul className="mt-1 space-y-1 border-l border-dashed border-white/10 pl-3">
+                    {entry.paths.map((path, pathIndex) => (
+                      <li
+                        key={path.join('-')}
+                        data-testid="possible-path"
+                        className="flex flex-wrap items-center gap-1 font-mono text-3xs text-slate-500"
+                      >
+                        {path.map((node, nodeIndex) => (
+                          <span key={`${pathIndex}-${nodeIndex}`} className="inline-flex items-center gap-1">
+                            {nodeIndex > 0 && <span className="text-slate-700">→</span>}
+                            <span
+                              className={
+                                nodeIndex === 0
+                                  ? 'rounded bg-white/5 px-1 py-0.5 text-slate-300'
+                                  : 'rounded border border-dashed border-white/10 px-1 py-0.5 text-slate-500'
+                              }
+                            >
+                              {formatStatus(node)}
+                            </span>
+                          </span>
+                        ))}
+                      </li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </details>
     </div>
   );
 }

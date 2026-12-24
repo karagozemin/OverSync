@@ -16,6 +16,7 @@
     "build": "tsc",
     "test": "vitest run",
     "test:watch": "vitest",
+    "replay:events": "tsx src/event-replay-cli.ts",
     "lint": "eslint src --ext .ts",
     "clean": "rm -rf dist"
   },

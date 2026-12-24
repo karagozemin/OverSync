@@ -50,6 +50,34 @@ And for secret-related errors:
 }
 ```
 
+### Order history
+
+`GET /api/orders/history` rejects an unknown, empty or repeated `direction`:
+
+```json
+{
+  "error": "invalid_direction",
+  "message": "direction must be one of: eth_to_xlm, xlm_to_eth"
+}
+```
+
+A cursor that does not belong to the request is refused with a `reason`:
+
+```json
+{
+  "error": "invalid_cursor",
+  "reason": "direction_mismatch",
+  "message": "Cursor was issued for a different direction filter"
+}
+```
+
+| `reason` | Meaning |
+|----------|---------|
+| `malformed` | The value is not a cursor this API issued. |
+| `network_mismatch` | The cursor was issued on another network. |
+| `user_mismatch` | The cursor was issued for another address. |
+| `direction_mismatch` | The `direction` filter was changed, added or removed since the cursor was issued. Restart from the first page. |
+
 ---
 
 ## HTTP 409 — Illegal Order Transition

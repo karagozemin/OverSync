@@ -1,4 +1,10 @@
 import { decodeEventLog, type Hex } from "viem";
+import {
+  buildExplorerLinkBundle,
+  type ExplorerNetwork,
+  type ExplorerLink,
+} from "@oversync/sdk";
+import type { ReceiptAmountSide } from "./receiptAmountComparison";
 
 /**
  * ABI fragments for the two HTLC versions OverSync currently supports.
@@ -76,7 +82,7 @@ export interface HtlcReceiptData {
   orderId: string;
   sourceChain: string;
   destinationChain: string;
-  lockTx: ReceiptExplorerLink;
+  lockTx: ReceiptExplorerLink | null;
   claimTx: ReceiptExplorerLink | null;
   refundTx: ReceiptExplorerLink | null;
   finalState: 'completed' | 'refunded' | 'failed';
@@ -87,16 +93,44 @@ export interface HtlcReceiptData {
   fromToken: string;
   toToken: string;
   estimatedAmount: string;
+  /** Optional saved destination estimate scoped to order, asset and network. */
+  savedEstimate?: ReceiptAmountSide | null;
+  /** Optional recorded destination amount scoped to order, asset and network. */
+  recordedAmount?: ReceiptAmountSide | null;
+  /** Optional destination network identifier for strict comparison scoping. */
+  destinationNetwork?: string;
 }
 
-const ETHERSCAN_BASE = 'https://sepolia.etherscan.io';
-const STELLAR_EXPLORER_BASE = 'https://stellar.expert/explorer/testnet';
+function receiptLink(
+  hash: string,
+  chain: 'ethereum' | 'stellar',
+  network: ExplorerNetwork,
+): ReceiptExplorerLink | null {
+  const bundle = buildExplorerLinkBundle(network, {
+    [chain]: { source: hash },
+  });
+  const link = bundle.links.find(
+    (entry) => entry.chain === chain && entry.leg === 'source',
+  );
+  if (!link || link.status !== 'available' || !link.url) return null;
+  return {
+    hash,
+    url: link.url,
+    label: chain === 'ethereum' ? 'Etherscan' : 'Stellar Expert',
+  };
+}
 
-function receiptLink(hash: string, chain: 'ethereum' | 'stellar'): { url: string; label: string } {
-  if (chain === 'ethereum') {
-    return { url: `${ETHERSCAN_BASE}/tx/${hash}`, label: 'Etherscan' };
+function receiptLinkForLeg(
+  link: ExplorerLink | undefined,
+): ReceiptExplorerLink | null {
+  if (!link || link.status !== 'available' || !link.url || !link.reference) {
+    return null;
   }
-  return { url: `${STELLAR_EXPLORER_BASE}/tx/${hash}`, label: 'Stellar Expert' };
+  return {
+    hash: link.reference,
+    url: link.url,
+    label: link.chain === 'ethereum' ? 'Etherscan' : 'Stellar Expert',
+  };
 }
 
 export function buildHtlcReceipt(params: {
@@ -112,20 +146,38 @@ export function buildHtlcReceipt(params: {
   refundTxHash?: string;
   refundNetwork?: 'ethereum' | 'stellar';
   timelockUnixSeconds?: number;
+  network?: ExplorerNetwork;
+  savedEstimate?: ReceiptAmountSide | null;
+  recordedAmount?: ReceiptAmountSide | null;
+  destinationNetwork?: string;
 }): HtlcReceiptData {
   const isEthToXlm = params.direction === 'eth-to-xlm';
-  const sourceChain = isEthToXlm ? 'Ethereum Sepolia' : 'Stellar Testnet';
-  const destChain = isEthToXlm ? 'Stellar Testnet' : 'Ethereum Sepolia';
+  const network = params.network ?? 'testnet';
+  const sourceChain = isEthToXlm
+    ? (network === 'testnet' ? 'Ethereum Sepolia' : 'Ethereum Mainnet')
+    : (network === 'testnet' ? 'Stellar Testnet' : 'Stellar Public');
+  const destChain = isEthToXlm
+    ? (network === 'testnet' ? 'Stellar Testnet' : 'Stellar Public')
+    : (network === 'testnet' ? 'Ethereum Sepolia' : 'Ethereum Mainnet');
 
-  const lockHash = isEthToXlm
-    ? (params.ethTxHash ?? params.stellarTxHash ?? '')
-    : (params.stellarTxHash ?? params.ethTxHash ?? '');
-
-  const lockChain: 'ethereum' | 'stellar' = isEthToXlm ? 'ethereum' : 'stellar';
-
-  const claimHash = isEthToXlm
-    ? (params.stellarTxHash ?? '')
-    : (params.ethTxHash ?? '');
+  const bundle = buildExplorerLinkBundle(network, {
+    ethereum: isEthToXlm
+      ? { source: params.ethTxHash }
+      : { destination: params.ethTxHash },
+    stellar: isEthToXlm
+      ? { destination: params.stellarTxHash }
+      : { source: params.stellarTxHash },
+  });
+  const lockLink = bundle.links.find(
+    (link) =>
+      link.leg === 'source' &&
+      link.chain === (isEthToXlm ? 'ethereum' : 'stellar'),
+  );
+  const claimLink = bundle.links.find(
+    (link) =>
+      link.leg === 'destination' &&
+      link.chain === (isEthToXlm ? 'stellar' : 'ethereum'),
+  );
 
   const finalState: HtlcReceiptData['finalState'] =
     params.status === 'completed' ? 'completed'
@@ -137,8 +189,7 @@ export function buildHtlcReceipt(params: {
     params.refundTxHash
       ? (() => {
           const rn = params.refundNetwork ?? (params.refundTxHash.startsWith('0x') ? 'ethereum' : 'stellar');
-          const link = receiptLink(params.refundTxHash, rn);
-          return { label: link.label, url: link.url, hash: params.refundTxHash };
+          return receiptLink(params.refundTxHash, rn, network);
         })()
       : null;
 
@@ -156,13 +207,8 @@ export function buildHtlcReceipt(params: {
     orderId: params.orderId,
     sourceChain,
     destinationChain: destChain,
-    lockTx: {
-      hash: lockHash,
-      ...receiptLink(lockHash, lockChain),
-    },
-    claimTx: claimHash
-      ? { hash: claimHash, ...receiptLink(claimHash, isEthToXlm ? 'stellar' : 'ethereum') }
-      : null,
+    lockTx: receiptLinkForLeg(lockLink),
+    claimTx: receiptLinkForLeg(claimLink),
     refundTx: refundLink,
     finalState,
     timelockSummary,
@@ -172,6 +218,11 @@ export function buildHtlcReceipt(params: {
     fromToken: params.fromToken,
     toToken: params.toToken,
     estimatedAmount: params.estimatedAmount,
+    ...(params.savedEstimate !== undefined ? { savedEstimate: params.savedEstimate } : {}),
+    ...(params.recordedAmount !== undefined ? { recordedAmount: params.recordedAmount } : {}),
+    ...(params.destinationNetwork !== undefined
+      ? { destinationNetwork: params.destinationNetwork }
+      : {}),
   };
 }
 
