@@ -12,7 +12,8 @@ vi.mock('@stellar/stellar-sdk', () => ({
   Memo: { text: vi.fn() },
 }));
 
-vi.mock('../config/networks', () => ({
+vi.mock('../config/networks', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../config/networks')>(),
   isTestnet: vi.fn(() => true),
   getCurrentNetwork: vi.fn(() => ({
     ethereum: {
