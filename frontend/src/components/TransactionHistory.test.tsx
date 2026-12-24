@@ -379,7 +379,7 @@ describe('Refund window row navigation (#549)', () => {
 
     await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
 
-    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const entry = screen.getByRole('button', { name: `Go to transaction ${tx.id}` });
     await user.click(entry);
 
     const row = document.getElementById(`refund-row-${tx.id}`);
@@ -397,7 +397,7 @@ describe('Refund window row navigation (#549)', () => {
 
     await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
 
-    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const entry = screen.getByRole('button', { name: `Go to transaction ${tx.id}` });
     const row = document.getElementById(`refund-row-${tx.id}`);
 
     entry.focus();
@@ -416,7 +416,7 @@ describe('Refund window row navigation (#549)', () => {
 
     await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
 
-    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const entry = screen.getByRole('button', { name: `Go to transaction ${tx.id}` });
     const row = document.getElementById(`refund-row-${tx.id}`);
 
     entry.focus();
@@ -441,7 +441,7 @@ describe('Refund window row navigation (#549)', () => {
     expect(document.getElementById(`refund-row-${tx.id}`)).not.toBeInTheDocument();
 
     // Activating the refund-window entry still reveals and moves to the row.
-    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const entry = screen.getByRole('button', { name: `Go to transaction ${tx.id}` });
     await user.click(entry);
 
     await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
@@ -498,7 +498,7 @@ describe('Refund window row navigation (#549)', () => {
 
     await waitFor(() => expect(screen.getByText('1 ETH')).toBeInTheDocument());
 
-    const entry = screen.getByRole('button', { name: new RegExp(tx.id) });
+    const entry = screen.getByRole('button', { name: `Go to transaction ${tx.id}` });
     await user.click(entry);
     await waitFor(() => {
       const row = document.getElementById(`refund-row-${tx.id}`);
