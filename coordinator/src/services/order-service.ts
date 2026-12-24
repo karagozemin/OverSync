@@ -1,6 +1,7 @@
 import type { Logger } from "pino";
 import { z } from "zod";
 import {
+  DIRECTIONS,
   OrdersRepository,
   type OrderRow,
   type OrderSnapshot,
@@ -63,7 +64,7 @@ export const ORDER_SERVICE_WRITER = "order-service";
 const DEFAULT_HISTORY_LIMIT = 50;
 
 export const announceSchema = z.object({
-  direction: z.enum(["eth_to_xlm", "xlm_to_eth"]),
+  direction: z.enum(DIRECTIONS),
   hashlock: z.string().regex(HEX32, "hashlock must be 0x + 64 hex chars").refine(
     (v) => v.toLowerCase() !== ZERO_HASHLOCK.toLowerCase(),
     "hashlock must not be all zeros"
@@ -232,14 +233,16 @@ export interface OrderService {
   history(
     address: string,
     limit?: number,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    direction?: Direction
   ): Promise<OrderRow[]>;
   historyPage(
     address: string,
     limit: number,
     before?: { createdAt: number; publicId: string },
     snapshotId?: number,
-    captureSnapshot?: boolean
+    captureSnapshot?: boolean,
+    direction?: Direction
   ): Promise<OrderHistoryPage>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
   getDurations(
@@ -366,13 +369,15 @@ export class OrderService {
    * Cursor-based history page. `before` is the validated keyset from the
    * previous page; omit it for the first page. `limit` defaults to a full page
    * so a bare `history(address)` still works for non-paginated callers.
+   * `direction` narrows the query itself, so `limit` counts matching orders.
    */
   history(
     address: string,
     limit = DEFAULT_HISTORY_LIMIT,
-    before?: { createdAt: number; publicId: string }
+    before?: { createdAt: number; publicId: string },
+    direction?: Direction
   ): Promise<OrderRow[]> {
-    return this.repo.findByAddressPage(address, limit, before);
+    return this.repo.findByAddressPage(address, limit, before, direction);
   }
 
   historyPage(
@@ -380,9 +385,10 @@ export class OrderService {
     limit: number,
     before?: { createdAt: number; publicId: string },
     snapshotId?: number,
-    captureSnapshot = false
+    captureSnapshot = false,
+    direction?: Direction
   ): Promise<OrderHistoryPage> {
-    return this.repo.findByAddressHistoryPage(address, limit, before, snapshotId, captureSnapshot);
+    return this.repo.findByAddressHistoryPage(address, limit, before, snapshotId, captureSnapshot, direction);
   }
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {

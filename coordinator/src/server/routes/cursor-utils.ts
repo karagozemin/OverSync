@@ -10,9 +10,16 @@
  * previous page, so a row inserted between two requests can never shift the
  * window the way `OFFSET` does.
  */
+import { isDirection, type Direction } from "../../persistence/orders-repo.js";
 
-const LEGACY_CURSOR_VERSION = 1;
+/** Version 2 added the snapshot boundary (`s`) and the direction filter (`d`). */
 export const CURSOR_VERSION = 2;
+
+/**
+ * Version 1 predates both, so every such cursor came from an unfiltered page
+ * without a snapshot. It is still accepted, but only for an unfiltered request.
+ */
+const LEGACY_CURSOR_VERSION = 1;
 
 /** `public_id` is 16 random bytes rendered as lowercase hex. */
 const PUBLIC_ID = /^[0-9a-f]{32}$/;
@@ -30,19 +37,24 @@ export interface HistoryCursor {
   network: string;
   /** Highest matching database order id visible on the initial page. */
   snapshotId?: number;
+  /** The direction filter of this page of history; absent when unfiltered. */
+  direction?: Direction;
 }
 
 /** The request a cursor is being checked against. */
 export interface CursorScope {
   user: string;
   network: string;
+  /** Absent when the request asks for both directions. */
+  direction?: Direction;
 }
 
 export type CursorRejection =
   | "malformed"
   | "unsupported_version"
   | "user_mismatch"
-  | "network_mismatch";
+  | "network_mismatch"
+  | "direction_mismatch";
 
 export type CursorValidation =
   | { ok: true; cursor: HistoryCursor }
@@ -64,14 +76,17 @@ function normaliseNetwork(network: string): string {
  * frontend can drop it straight into a `URLSearchParams`.
  */
 export function encodeHistoryCursor(cursor: HistoryCursor): string {
-  const version = cursor.snapshotId === undefined ? LEGACY_CURSOR_VERSION : CURSOR_VERSION;
+  const version =
+    cursor.snapshotId === undefined && cursor.direction === undefined ? LEGACY_CURSOR_VERSION : CURSOR_VERSION;
   const payload = {
     v: version,
     c: Math.trunc(cursor.createdAt),
     p: cursor.publicId.toLowerCase(),
     u: normaliseUser(cursor.user),
     n: normaliseNetwork(cursor.network),
-    ...(cursor.snapshotId === undefined ? {} : { s: cursor.snapshotId })
+    ...(cursor.snapshotId === undefined ? {} : { s: cursor.snapshotId }),
+    // Always present in version 2, so "unfiltered" is stated rather than inferred.
+    ...(version === CURSOR_VERSION ? { d: cursor.direction ?? null } : {})
   };
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
@@ -91,27 +106,36 @@ export function decodeHistoryCursor(raw: unknown): HistoryCursor | null {
   }
   if (typeof parsed !== "object" || parsed === null) return null;
 
-  const { v, c, p, u, n, s } = parsed as Record<string, unknown>;
-  if (v !== LEGACY_CURSOR_VERSION && v !== CURSOR_VERSION) return null;
+  const { v, c, p, u, n, s, d } = parsed as Record<string, unknown>;
+  if (v === LEGACY_CURSOR_VERSION) {
+    // Version 1 never carried a snapshot or a direction; one that does was not issued here.
+    if (s !== undefined || d !== undefined) return null;
+  } else if (v !== CURSOR_VERSION || (d !== null && !isDirection(d))) {
+    return null;
+  }
+  if (s !== undefined && (typeof s !== "number" || !Number.isSafeInteger(s) || s < 1)) return null;
   if (typeof c !== "number" || !Number.isInteger(c) || c < 0) return null;
   if (typeof p !== "string" || !PUBLIC_ID.test(p)) return null;
   if (typeof u !== "string" || u.length === 0) return null;
   if (typeof n !== "string" || !NETWORK.test(n)) return null;
 
-  if (v === CURSOR_VERSION) {
-    if (typeof s !== "number" || !Number.isSafeInteger(s) || s < 1) return null;
-    return { createdAt: c, publicId: p, user: u, network: n, snapshotId: s };
-  }
-  if (s !== undefined) return null;
-  return { createdAt: c, publicId: p, user: u, network: n };
+  return {
+    createdAt: c,
+    publicId: p,
+    user: u,
+    network: n,
+    ...(typeof s === "number" ? { snapshotId: s } : {}),
+    ...(isDirection(d) ? { direction: d } : {})
+  };
 }
 
 /**
  * Decode a cursor *and* check it against the request it was sent with.
  *
- * A cursor is only meaningful to the user and the network it was minted for.
- * Replaying someone else's cursor would page through their orders, and
- * replaying a testnet cursor against mainnet would silently skip a page.
+ * A cursor is only meaningful to the user, network and direction filter it was
+ * minted for. Replaying someone else's cursor would page through their orders,
+ * replaying a testnet cursor against mainnet would silently skip a page, and
+ * changing the direction midstream would skip every newer matching order.
  */
 export function validateHistoryCursor(raw: unknown, scope: CursorScope): CursorValidation {
   const cursor = decodeHistoryCursor(raw);
@@ -134,6 +158,13 @@ export function validateHistoryCursor(raw: unknown, scope: CursorScope): CursorV
       ok: false,
       reason: "user_mismatch",
       message: "Cursor was issued for a different user"
+    };
+  }
+  if (cursor.direction !== scope.direction) {
+    return {
+      ok: false,
+      reason: "direction_mismatch",
+      message: "Cursor was issued for a different direction filter"
     };
   }
   return { ok: true, cursor };

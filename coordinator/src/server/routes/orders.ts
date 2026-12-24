@@ -1,6 +1,11 @@
 import { Router, type Request } from "express";
 import { z } from "zod";
-import type { OrderRow, OrderSnapshot } from "../../persistence/orders-repo.js";
+import {
+  DIRECTIONS,
+  isDirection,
+  type OrderRow,
+  type OrderSnapshot
+} from "../../persistence/orders-repo.js";
 import {
   announceSchema,
   isTransitionRejection,
@@ -257,15 +262,26 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     }
     const limit = rawLimit;
 
+    // Absent means "both directions". Anything else must be exactly one route
+    // value: a typo has to fail rather than quietly return unfiltered history.
+    const direction = req.query.direction;
+    if (direction !== undefined && !isDirection(direction)) {
+      res.status(400).json({
+        error: "invalid_direction",
+        message: `direction must be one of: ${DIRECTIONS.join(", ")}`
+      });
+      return;
+    }
+
     // The cursor is the only thing that decides where page N+1 starts. It is
     // validated against this request before it can reach the query layer, so a
-    // cursor from another user or another network is a hard error rather than
-    // a silently short page.
+    // cursor from another user, network or direction filter is a hard error
+    // rather than a silently short page.
     let before: Pick<HistoryCursor, "createdAt" | "publicId"> | undefined;
     let snapshotId: number | undefined;
     const cursorParam = req.query.cursor;
     if (cursorParam !== undefined) {
-      const validation = validateHistoryCursor(cursorParam, { user: address, network });
+      const validation = validateHistoryCursor(cursorParam, { user: address, network, direction });
       if (!validation.ok) {
         res.status(400).json({ error: "invalid_cursor", reason: validation.reason, message: validation.message });
         return;
@@ -283,7 +299,8 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
         limit + 1,
         before,
         snapshotId,
-        cursorParam === undefined
+        cursorParam === undefined,
+        direction
       );
       const rows = historyPage.rows;
       const nextSnapshotId = cursorParam === undefined ? historyPage.snapshotId : snapshotId;
@@ -298,6 +315,7 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
               publicId: last.publicId,
               user: address,
               network,
+              direction,
               ...(typeof nextSnapshotId === "number" ? { snapshotId: nextSnapshotId } : {})
             })
           : null;
