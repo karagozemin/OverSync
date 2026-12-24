@@ -75,6 +75,30 @@ function toHistoryRow(
   };
 }
 
+/**
+ * Whether a cached row may be shown for the connected account and network.
+ *
+ * Rows naming a different wallet or network are hidden. Rows saved without an
+ * address cannot be attributed, so they stay visible.
+ */
+function belongsToAccount(
+  tx: Transaction,
+  network: 'testnet' | 'mainnet',
+  ethAddress?: string,
+  stellarAddress?: string
+): boolean {
+  if (!ethAddress && !stellarAddress) return true;
+  if (tx.networkMode && tx.networkMode !== network) return false;
+  const comparable = [
+    [tx.ethAddress, ethAddress],
+    [tx.stellarAddress, stellarAddress],
+  ].filter(([saved, connected]) => saved && connected);
+  return (
+    comparable.length === 0 ||
+    comparable.some(([saved, connected]) => saved!.toLowerCase() === connected!.toLowerCase())
+  );
+}
+
 interface SavedTransferSelection {
   orderId: string;
   ethAddress: string | null;
@@ -140,6 +164,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // Opaque token for the next page, issued by the coordinator. Never built here.
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
+  // True while the rows on screen could not be confirmed with the coordinator.
+  const [isStale, setIsStale] = useState(false);
   // Inclusive local calendar dates (YYYY-MM-DD). Empty means "no bound".
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
@@ -147,6 +173,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // sequence is stale is dropped, so a slow page from an old filter can never
   // overwrite the list for the current one.
   const requestSeqRef = useRef(0);
+  // Sequence of the first-page request in flight, so reconnect events join it.
+  const firstPageSeqRef = useRef<number | null>(null);
   const [activeSelection, setActiveSelection] = useState<{ orderId: string; scope: string } | null>(null);
   const [transitionRequest, setTransitionRequest] = useState<TransitionRequestState | null>(null);
   const [transitionRetry, setTransitionRetry] = useState(0);
@@ -236,6 +264,16 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       return [];
     }
   }, []);
+
+  /** Cached rows for the connected account. The stored list itself keeps every account's rows. */
+  const loadAccountRows = useCallback(
+    (): Transaction[] =>
+      loadFromStorage().filter((tx) =>
+        belongsToAccount(tx, networkMode, ethAddress, stellarAddress)
+      ),
+    [loadFromStorage, networkMode, ethAddress, stellarAddress]
+  );
+
   /**
    * Fetch one page of coordinator history.
    *
@@ -248,7 +286,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     const parsed = localDateRangeToUnix({ fromDate, toDate });
     const range = parsed.error ? null : parsed.range;
     if (!ethAddress && !stellarAddress) {
-      commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
+      commitTransactions(filterTransactionsByDateRange(loadAccountRows(), range));
       setNextCursor(null);
       setHistoryError(null);
       return;
@@ -256,6 +294,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     if (parsed.error) return;
 
     const seq = ++requestSeqRef.current;
+    if (cursor === null) firstPageSeqRef.current = seq;
     setIsLoading(true);
     try {
       const network = isTestnet() ? 'testnet' : 'mainnet';
@@ -284,7 +323,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
       // Merge repeated orders and reconcile local entries by their on-chain identifiers.
       // Earlier pages stay on the list: a page is added, never swapped in.
-      const localInRange = filterTransactionsByDateRange(local, range);
+      const localInRange = filterTransactionsByDateRange(loadAccountRows(), range);
       const base = seedFromCache
         ? mergeTransactions(transactionsRef.current, localInRange)
         : transactionsRef.current;
@@ -310,6 +349,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       );
       setNextCursor(page.nextCursor);
       setHistoryError(null);
+      if (cursor === null) setIsStale(false);
     } catch (err) {
       if (seq !== requestSeqRef.current) return;
       // A rejected cursor is a hard stop, not a fallback: rendering the local
@@ -321,11 +361,15 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       // A failed *later* page must leave the loaded pages untouched, so the
       // user can tell the difference between "no more orders" and "we lost the
       // cursor". Only a failed first page falls back to the local cache.
-      if (cursor === null) commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
+      if (cursor === null) {
+        setIsStale(true);
+        commitTransactions(filterTransactionsByDateRange(loadAccountRows(), range));
+      }
     } finally {
+      if (firstPageSeqRef.current === seq) firstPageSeqRef.current = null;
       if (seq === requestSeqRef.current) setIsLoading(false);
     }
-  }, [ethAddress, stellarAddress, scopeKey, fromDate, toDate, loadFromStorage, commitTransactions]);
+  }, [ethAddress, stellarAddress, scopeKey, fromDate, toDate, loadFromStorage, loadAccountRows, commitTransactions]);
 
   const refreshFromCoordinator = useCallback(
     () => fetchHistoryPage(null, false),
@@ -351,13 +395,31 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     const range = parsed.error ? null : parsed.range;
     setNextCursor(null);
     setHistoryError(null);
-    commitTransactions(filterTransactionsByDateRange(loadFromStorage(), range));
+    setIsStale(false);
+    commitTransactions(filterTransactionsByDateRange(loadAccountRows(), range));
     if (parsed.error) {
       setIsLoading(false);
       return;
     }
     void fetchHistoryPage(null, true);
-  }, [fromDate, toDate, loadFromStorage, fetchHistoryPage, commitTransactions]);
+  }, [fromDate, toDate, loadAccountRows, fetchHistoryPage, commitTransactions]);
+
+  // Losing the connection keeps the loaded rows and marks them stale. Coming
+  // back refreshes once: repeated events join the first-page request in flight.
+  useEffect(() => {
+    if (!ethAddress && !stellarAddress) return;
+    const handleOffline = () => setIsStale(true);
+    const handleOnline = () => {
+      if (firstPageSeqRef.current !== null && firstPageSeqRef.current === requestSeqRef.current) return;
+      void fetchHistoryPage(null, false);
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [ethAddress, stellarAddress, fetchHistoryPage]);
 
   const clearDates = () => {
     setFromDate('');
@@ -677,19 +739,22 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
     refundHash: string,
     refundNetwork: 'ethereum' | 'stellar'
   ) => {
-    const next = transactionsRef.current.map((tx) =>
+    const refundedAt = Date.now();
+    const applyRefund = (tx: Transaction): Transaction =>
       tx.id === orderId
         ? {
             ...tx,
             status: 'cancelled' as const,
             refundTxHash: refundHash,
             refundNetwork,
-            refundedAt: Date.now(),
+            refundedAt,
           }
-        : tx
-    );
+        : tx;
+    const next = transactionsRef.current.map(applyRefund);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      // Rows hidden by the date range or belonging to another account stay saved.
+      const persisted = mergeTransactions(loadFromStorage(), transactionsRef.current).map(applyRefund);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(persisted));
     } catch {
       /* ignore */
     }
@@ -818,6 +883,23 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         >
           <p className="font-semibold">Could not load transaction history</p>
           <p className="mt-1 text-red-100/80">{historyError}</p>
+        </div>
+      )}
+
+      {isStale && (
+        <div
+          role="status"
+          className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/25 bg-amber-500/10 px-4 py-3 text-sm text-amber-100"
+        >
+          <p>History is unavailable. Showing the last saved history for this account.</p>
+          <button
+            type="button"
+            onClick={() => void refreshFromCoordinator()}
+            disabled={isLoading}
+            className="rounded-full border border-white/15 px-3 py-1 text-xs font-semibold hover:bg-white/10 disabled:opacity-60"
+          >
+            Retry history
+          </button>
         </div>
       )}
 
@@ -979,6 +1061,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                   <span className="text-xs text-slate-400">
                     {formatTime(tx.timestamp)}
                   </span>
+                  {isStale && (
+                    <span className="rounded-full border border-amber-400/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                      May be stale
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">

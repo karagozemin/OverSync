@@ -81,3 +81,27 @@ example when several refreshes in a row have failed.
   editable, and submit is disabled until a refresh succeeds.
 - **Refresh quote** and **Retry quote** only call `/api/prices`. They never call
   wallet APIs.
+
+## Recover transaction history after reconnecting
+
+Transaction history shows saved rows only for the connected wallet and network.
+Rows saved without an address cannot be attributed and stay visible. While the
+coordinator is unavailable the last rows remain on screen, marked
+**May be stale**. An update that shares an order ID, hashlock or transaction hash
+updates the existing row instead of adding a duplicate.
+
+To reproduce the recovery flow:
+
+1. Connect a wallet on Testnet, open **History** and wait for the rows to load.
+2. In browser DevTools, select **Network > Offline**. The rows stay visible with
+   **May be stale**.
+3. Select **Online**. History refreshes once, however many reconnect events the
+   browser sends. If that refresh fails, select **Retry history**.
+
+Expected output: the same single row stays visible during the outage and its
+status updates after the refresh. A second row is not added.
+
+```sh
+pnpm --filter @oversync/frontend exec vitest run \
+  src/components/TransactionHistory.reconnect.test.tsx
+```
