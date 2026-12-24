@@ -352,7 +352,7 @@ export function previewPresetEligibility(
 
   for (const preset of presets) {
     const result = evaluatePresetEligibility(preset, criteria);
-    if (result.eligible) {
+    if (result.eligible === true) {
       matching.push(result);
     } else {
       rejected.push(result);

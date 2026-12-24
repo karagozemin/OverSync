@@ -299,7 +299,7 @@ class FixtureSession {
     await this.ready;
     const before = await this.manager.calculateFillProgress(this.orderId);
 
-    let outcome: StepResult['outcome'] = 'accepted';
+    let outcome = 'accepted' as StepResult['outcome'];
     let reason: string | null = null;
     await quietly(async () => {
       try {
