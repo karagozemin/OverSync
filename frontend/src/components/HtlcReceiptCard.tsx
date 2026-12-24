@@ -1,5 +1,6 @@
 import { ExternalLink, FileText, ShieldCheck, Clock, ArrowRight } from 'lucide-react';
 import type { HtlcReceiptData } from '../lib/parseHtlcReceipt';
+import { compareReceiptAmounts } from '../lib/receiptAmountComparison';
 import CopyableIdentifier from './CopyableIdentifier';
 import SafeExternalLink from './SafeExternalLink';
 
@@ -26,11 +27,34 @@ const STATUS_CONFIG = {
   failed: { label: 'Failed', classes: 'text-red-400 bg-red-500/20' },
 } as const;
 
+const COMPARISON_LABELS = {
+  matched: 'Matches estimate',
+  above_estimate: 'Above estimate',
+  below_estimate: 'Below estimate',
+  unavailable: 'Comparison unavailable',
+} as const;
+
 export default function HtlcReceiptCard({ receipt }: Props) {
   const statusCfg = STATUS_CONFIG[receipt.finalState];
+  const shouldCompare =
+    receipt.savedEstimate !== undefined || receipt.recordedAmount !== undefined;
+  const comparison = shouldCompare
+    ? compareReceiptAmounts({
+        direction: receipt.direction,
+        orderId: receipt.orderId,
+        asset: receipt.toToken,
+        network: receipt.destinationNetwork ?? receipt.destinationChain,
+        expected: receipt.savedEstimate,
+        recorded: receipt.recordedAmount,
+      })
+    : null;
 
   return (
-    <div className="mt-3 rounded-xl border border-cyan-200/15 bg-cyan-500/[0.04] p-4 text-sm">
+    <div
+      key={receipt.orderId}
+      data-order-id={receipt.orderId}
+      className="mt-3 rounded-xl border border-cyan-200/15 bg-cyan-500/[0.04] p-4 text-sm"
+    >
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2">
           <FileText className="h-4 w-4 text-cyan-300" />
@@ -71,12 +95,57 @@ export default function HtlcReceiptCard({ receipt }: Props) {
         </div>
       </div>
 
+      {comparison && (
+        <section
+          key={`comparison-${receipt.orderId}`}
+          aria-label={`Destination amount comparison for order ${receipt.orderId}`}
+          className="mb-3 rounded-lg border border-white/10 bg-black/20 px-3 py-2"
+        >
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-slate-400">Expected vs recorded</span>
+            <span className="font-semibold text-white">
+              {COMPARISON_LABELS[comparison.status]}
+            </span>
+          </div>
+          {comparison.status === 'unavailable' ? (
+            <p className="mt-1 text-[11px] text-slate-400" role="status">
+              {comparison.detail}
+            </p>
+          ) : (
+            <dl className="mt-1.5 space-y-1 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-slate-500">Expected</dt>
+                <dd className="font-mono text-slate-200">
+                  {comparison.expectedFormatted} {comparison.asset}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-slate-500">Recorded</dt>
+                <dd className="font-mono text-slate-200">
+                  {comparison.recordedFormatted} {comparison.asset}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <dt className="text-slate-500">Difference</dt>
+                <dd className="font-mono text-white">
+                  {comparison.signedDifferenceFormatted} {comparison.asset}
+                </dd>
+              </div>
+            </dl>
+          )}
+        </section>
+      )}
+
       <div className="mb-3 space-y-1.5">
         <div className="flex items-center justify-between rounded-md bg-black/20 px-3 py-1.5">
           <span className="flex items-center gap-1.5 text-[11px] text-slate-400">
             Lock
           </span>
-          <ExplorerLink url={receipt.lockTx.url} label={receipt.lockTx.label} hash={receipt.lockTx.hash} />
+          {receipt.lockTx ? (
+            <ExplorerLink url={receipt.lockTx.url} label={receipt.lockTx.label} hash={receipt.lockTx.hash} />
+          ) : (
+            <span className="text-[11px] text-slate-500">Unavailable</span>
+          )}
         </div>
         {receipt.claimTx && (
           <div className="flex items-center justify-between rounded-md bg-black/20 px-3 py-1.5">
