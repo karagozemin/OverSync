@@ -158,6 +158,8 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   const [isLoading, setIsLoading] = useState(false);
   const [filter, setFilter] = useState<'all' | 'pending' | 'completed' | 'cancelled'>('all');
   const [refundTarget, setRefundTarget] = useState<Transaction | null>(null);
+  /** Id of the refund-window entry whose matching history row is focused/highlighted. */
+  const [refundHighlightedId, setRefundHighlightedId] = useState<string | null>(null);
   const [manualRefundingIds, setManualRefundingIds] = useState<Set<string>>(() => new Set());
   const [expandedTxIds, setExpandedTxIds] = useState<Set<string>>(new Set());
   const [receiptOpenIds, setReceiptOpenIds] = useState<Set<string>>(() => new Set());
@@ -606,6 +608,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
   // reset it whenever the connected accounts change.
   useEffect(() => {
     setRefundWindowNowMs(Date.now());
+    setRefundHighlightedId(null);
     const timer = setInterval(() => setRefundWindowNowMs(Date.now()), 1_000);
     return () => clearInterval(timer);
   }, [ethAddress, stellarAddress]);
@@ -705,6 +708,38 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
       return next;
     });
   };
+
+  /**
+   * Switch the history filter and clear any refund-row highlight, so a user
+   * filter change never leaves a stale highlight behind.
+   */
+  const setHistoryFilter = useCallback((key: typeof filter) => {
+    setFilter(key);
+    setRefundHighlightedId(null);
+  }, []);
+
+  /**
+   * Reveal and focus the history row that matches a refund-window entry.
+   *
+   * The entry list only contains pending orders, but the active filter may hide
+   * pending rows (e.g. "Completed"), so we switch to "all" first, then scroll
+   * into view and focus the matching row once it has rendered.
+   */
+  const scrollToRefundRow = useCallback((txId: string) => {
+    setFilter('all');
+    setRefundHighlightedId(txId);
+  }, []);
+
+  useEffect(() => {
+    if (!refundHighlightedId) return;
+    const el = document.getElementById(`refund-row-${refundHighlightedId}`);
+    if (el) {
+      if (typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      el.focus({ preventScroll: true });
+    }
+  }, [refundHighlightedId]);
 
   /**
    * A pending ETH→XLM swap is "refundable" once we have all three on-chain
@@ -945,7 +980,7 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
         ].map(({ key, label }) => (
           <button
             key={key}
-            onClick={() => setFilter(key as any)}
+            onClick={() => setHistoryFilter(key as any)}
             className={`whitespace-nowrap rounded-full px-4 py-2 text-sm font-semibold transition-colors ${
               filter === key
                 ? 'brand-cta'
@@ -988,7 +1023,13 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
                           className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-white/10 bg-white/[0.02] text-sm"
                         >
                           <div className="flex items-center gap-2">
-                            <span className="text-slate-400">{item.txId}</span>
+                            <button
+                              onClick={() => scrollToRefundRow(item.txId)}
+                              aria-label={`Go to transaction ${item.txId}`}
+                              className="text-slate-400 underline underline-offset-4 hover:text-cyan-400 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 rounded-md px-1"
+                            >
+                              {item.txId}
+                            </button>
                             <span className="text-xs text-slate-500">{item.direction}</span>
                           </div>
                           <div className="flex items-center gap-2">
@@ -1050,7 +1091,11 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
           filteredTransactions.map((tx) => (
             <div
               key={tx.id}
-              className="rounded-2xl border border-white/10 bg-white/[0.045] p-4 transition hover:border-cyan-200/20 hover:bg-white/[0.065]"
+              id={`refund-row-${tx.id}`}
+              tabIndex={-1}
+              className={`rounded-2xl border border-white/10 bg-white/[0.045] p-4 transition hover:border-cyan-200/20 hover:bg-white/[0.065] ${
+                refundHighlightedId === tx.id ? 'ring-2 ring-cyan-400' : ''
+              }`}
             >
               <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-3">
