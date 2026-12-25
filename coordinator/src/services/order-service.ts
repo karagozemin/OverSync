@@ -285,6 +285,10 @@ export interface OrderService {
     before?: { createdAt: number; publicId: string }
   ): Promise<OrderRow[]>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
+  getDurations(
+    publicId: string,
+    referenceTimestamp?: number
+  ): Promise<OrderDurationBreakdown | null>;
   getRejectedTransitions(publicId: string): Promise<OrderRejectedTransition[]>;
   findByHashlock(hashlock: string): Promise<OrderRow | null>;
   findByPreimage(preimage: string): Promise<OrderRow | null>;
@@ -443,6 +447,30 @@ export class OrderService {
 
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]> {
     return this.repo.getTransitions(publicId);
+  }
+
+  /**
+   * Read-only duration breakdown over applied transition summaries. Refused
+   * attempts are excluded because `getTransitions` returns applied summaries
+   * only. Returns null when the order does not exist.
+   */
+  async getDurations(
+    publicId: string,
+    referenceTimestamp: number = Math.floor(Date.now() / 1000)
+  ): Promise<OrderDurationBreakdown | null> {
+    const order = await this.repo.findByPublicId(publicId);
+    if (!order) return null;
+    const transitions = await this.repo.getTransitions(publicId);
+    const reduced = reduceOrderStateDurations(transitions, referenceTimestamp);
+    return {
+      orderId: order.publicId,
+      currentState: reduced.currentState ?? order.status,
+      referenceTimestamp,
+      completedIntervals: reduced.completedIntervals,
+      currentStateEnteredAt: reduced.currentStateEnteredAt,
+      currentStateAgeSeconds: reduced.currentStateAgeSeconds,
+      gaps: reduced.gaps
+    };
   }
 
   /**

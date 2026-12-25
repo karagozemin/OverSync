@@ -35,6 +35,7 @@ export interface Transaction {
   autoRefundFailed?: boolean;
   autoRefundError?: string;
   networkMode?: 'mainnet' | 'testnet';
+  [key: string]: unknown;
 }
 
 // Hash patterns that indicate fabricated/demo data, used to filter out legacy

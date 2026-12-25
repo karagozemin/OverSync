@@ -315,14 +315,19 @@ export default function TransactionHistory({ ethAddress, stellarAddress }: Trans
 
       const page = readHistoryPage(body);
       const local = loadFromStorage();
-      const saved = new Map(local.map(tx => [tx.id, tx]));
       const remote: Transaction[] = page.orders
-        .map((order) => mapCoordinatorOrderToTransaction(order as any))
+        .map((order) => {
+          const saved = local.find(
+            (tx) =>
+              tx.id === (order as any).id ||
+              (tx.onChainOrderId !== undefined &&
+                tx.onChainOrderId === (order as any)?.src?.orderId)
+          );
+          return toHistoryRow(order, network, saved);
+        })
         .filter(isRealTransaction);
       if (seq !== requestSeqRef.current) return;
 
-      // Merge repeated orders and reconcile local entries by their on-chain identifiers.
-      // Earlier pages stay on the list: a page is added, never swapped in.
       const localInRange = filterTransactionsByDateRange(loadAccountRows(), range);
       const base = seedFromCache
         ? mergeTransactions(transactionsRef.current, localInRange)

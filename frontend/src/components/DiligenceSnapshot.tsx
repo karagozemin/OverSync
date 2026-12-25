@@ -1,6 +1,10 @@
 import React from 'react';
+import { isMainnetEnabled, ETHEREUM_NETWORKS } from '../config/networks';
+import { getDeploymentRecord, diffDeploymentRecords, type DeploymentRecord } from '../config/deployment';
+import { getSelfCheckDeploymentRecord } from './DeploymentSelfCheck';
+import { AlertTriangle, ExternalLink, ShieldAlert } from 'lucide-react';
+import CopyableIdentifier from './CopyableIdentifier';
 import { useDeploymentContext } from '../context/DeploymentContext';
-import { ETHEREUM_NETWORKS } from '../config/networks';
 
 export interface DiligenceSnapshotProps {
   /** Record the snapshot renders. Defaults to the shared deployment module. */
@@ -256,7 +260,7 @@ export const DiligenceSnapshot: React.FC<ContextDiligenceSnapshotProps> = ({ sel
     );
   }
 
-  const networkConfig = ETHEREUM_NETWORKS[deploymentRecord.networkId];
+  const networkConfig = Object.values(ETHEREUM_NETWORKS).find((n) => String(n.id) === String(deploymentRecord.networkId));
 
   return (
     <div className="dil-snapshot" data-testid="dil-snapshot-visible">

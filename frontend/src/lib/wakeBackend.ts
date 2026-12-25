@@ -18,6 +18,3 @@ export function pingBackendWake(): void {
   });
 }
 
-export async function wakeBackend(): Promise<void> {
-  pingBackendWake();
-}

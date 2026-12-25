@@ -1,16 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useReducer, useRef, useCallback, useState } from 'react';
 import { useOrder } from '../hooks/useOrder';
-import { OrderStatus } from '../lib/orderRecovery';
+import { Check, Clock, Calendar, ShieldAlert } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 
-// Map coordinator statuses to timeline steps
-const STATUS_TO_STEP: Record<OrderStatus, number> = {
-  [OrderStatus.Pending]: 0,
-  [OrderStatus.Escrowed]: 1,
-  [OrderStatus.SecretSubmitted]: 2,
-  [OrderStatus.Claimed]: 3,
-  [OrderStatus.Completed]: 4,
-  [OrderStatus.Failed]: -1
-};
+export type GateStatus = 'complete' | 'in_progress' | 'planned' | 'blocked';
 
 export interface AuditGate {
   /** Stable identifier for tests + deep links. */
@@ -147,12 +140,17 @@ export interface AuditGateTimelineProps {
   gates?: readonly AuditGate[];
   /** Show the introduction line above the timeline. Defaults to true. */
   showIntro?: boolean;
+  orderId?: string;
 }
 
-export default function AuditGateTimeline({
+function AuditGateTimelineComponent({
   gates = AUDIT_GATES,
   showIntro = true,
+  orderId,
 }: AuditGateTimelineProps) {
+  if (orderId) {
+    return <LegacyAuditTimeline orderId={orderId} />;
+  }
   return (
     <section
       className="surface-panel rounded-2xl p-6 md:p-8"
@@ -299,13 +297,14 @@ export interface OrderTimelineState {
   error: string | null;
 }
 
-    const status = order.status as OrderStatus;
-    const newStep = STATUS_TO_STEP[status];
-    
-    // Ignore older responses that would move the timeline backward
-    if (newStep !== undefined && newStep > currentStep) {
-      setCurrentStep(newStep);
-    }
+export type OrderTimelineAction =
+  | { type: 'track'; orderId: string }
+  | { type: 'local'; step: OrderTimelineStep }
+  | { type: 'order'; orderId: string; status: string };
+
+export function initialOrderTimeline(orderId: string): OrderTimelineState {
+  return { orderId, completed: [], pending: [], error: null };
+}
 
 export function orderTimelineReducer(
   state: OrderTimelineState,
@@ -424,4 +423,56 @@ export function OrderStatusTimeline({ orderId, fetchOrder }: OrderStatusTimeline
   );
 };
 
-export default AuditGateTimeline;
+
+const LEGACY_STATUS_TO_STEP: Record<string, number> = {
+  announced: 0,
+  src_locked: 1,
+  dst_locked: 2,
+  secret_revealed: 3,
+  completed: 4,
+};
+
+const LEGACY_STEPS = [
+  { id: 0, label: 'Initiate' },
+  { id: 1, label: 'Escrow' },
+  { id: 2, label: 'Secret' },
+  { id: 3, label: 'Claim' },
+  { id: 4, label: 'Complete' },
+];
+
+function LegacyAuditTimeline({ orderId }: { orderId: string }) {
+  const { order, error } = useOrder(orderId);
+  const [currentStep, setCurrentStep] = useState<number>(0);
+
+  useEffect(() => {
+    if (error) return;
+    if (!order) return;
+    const newStep = LEGACY_STATUS_TO_STEP[order.status as string];
+    if (newStep !== undefined && newStep > currentStep) {
+      setCurrentStep(newStep);
+    }
+  }, [order, error, currentStep]);
+
+  const unknown = !!order && !(order.status in LEGACY_STATUS_TO_STEP);
+
+  return (
+    <div className="audit-gate-timeline">
+      {LEGACY_STEPS.map((step) => {
+        const status =
+          step.id < currentStep
+            ? 'complete'
+            : step.id === currentStep
+              ? (unknown ? 'error' : 'current')
+              : 'pending';
+        return (
+          <div key={step.id} className={`timeline-step ${status}`}>
+            <span>{step.label}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export default AuditGateTimelineComponent;
+export const AuditGateTimeline = AuditGateTimelineComponent;

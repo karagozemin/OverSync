@@ -111,12 +111,9 @@ export function useBackendStatus(
   const lastProbeStartedAtRef = useRef<number | null>(null);
   const networkRef = useRef<DiagnosticNetwork>(network);
 
-  const check = useCallback(async () => {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const requestId = ++requestIdRef.current;
-    const timerId = window.setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const applyObservation = useCallback((observation: HealthObservation) => {
+    setHealth((previous) => applyHealthObservation(previous, observation, thresholds));
+  }, [thresholds]);
 
   const cancelProbe = useCallback(() => {
     abortRef.current?.abort();

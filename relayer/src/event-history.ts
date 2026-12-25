@@ -100,6 +100,22 @@ export interface EventStatistics {
   }>;
 }
 
+export interface EventIndexConsistencyReport {
+  indexingEnabled: boolean;
+  consistent: boolean;
+  retainedEvents: number;
+  indexedEntries: number;
+  missing: { count: number; eventIds: string[]; truncated: boolean };
+  stale: { count: number; eventIds: string[]; truncated: boolean };
+  duplicated: { count: number; eventIds: string[]; truncated: boolean };
+}
+
+export interface EventIndexRepairResult {
+  repaired: boolean;
+  before: EventIndexConsistencyReport;
+  after: EventIndexConsistencyReport;
+}
+
 // Event batch for efficient processing
 export interface EventBatch {
   id: string;
@@ -757,6 +773,10 @@ export class EventHistoryManager {
       (query.eventTypes?.length ?? 0) > 0 ||
       (query.resolvers?.length ?? 0) > 0 ||
       (query.chainIds?.length ?? 0) > 0;
+
+    const intersect = (candidates: EventMessage[]) => {
+      events = events.length === 0 ? candidates : events.filter((event) => candidates.includes(event));
+    };
 
     // Use most selective index first
     if (query.orderHashes && query.orderHashes.length > 0) {

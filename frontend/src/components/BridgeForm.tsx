@@ -10,23 +10,42 @@ import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
+import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
+import { classifyQuoteFreshness } from '../lib/quoteFreshness';
+import { usePriceRate } from '../hooks/usePriceRate';
+import type { TransferDraft } from '../lib/transferReview';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import { wakeBackend } from '../lib/wakeBackend';
+import {
+  initialReviewState,
+  syncDraft,
+  startReview,
+  receiveQuote,
+  acceptQuote,
+  confirmReview,
+  cancelReview,
+  submissionFailed,
+  submissionSucceeded,
+  submissionUnconfirmed,
+  dismissUnconfirmed,
+  isWalletRejection,
+  type PendingTransaction,
+} from '../lib/transferReview';
+import PriceRatePanel from './PriceRatePanel';
+import TransferReviewPanel from './TransferReviewPanel';
+import OrderRecoveryBanner from './OrderRecoveryBanner';
 import type { Address } from 'viem';
 import NetworkMismatchBanner from './NetworkMismatchBanner';
-import OrderStaleBanner from './OrderStaleBanner';
+import { checkOrderFreshness } from '../lib/orderFreshness';
 import RefundDialog from '../features/refund/RefundDialog';
 import {
-  checkOrderFreshness,
   clearActiveOrder,
-  clearActiveOrderId,
   getActiveOrder,
   getActiveOrderId,
   isOrderStale,
   isResponseForCurrentOrder,
   setActiveOrder,
-  setActiveOrderId,
   type RecoveredOrder,
 } from '../lib/orderRecovery';
 
@@ -1784,7 +1803,7 @@ export default function BridgeForm({
               }}
               pendingTxUrl={
                 review.pendingTx
-                  ? `${networkInfo[review.pendingTx.chain].explorerUrl}/tx/${review.pendingTx.hash}`
+                  ? `${(networkInfo as any)[review.pendingTx.chain]?.explorerUrl}/tx/${review.pendingTx.hash}`
                   : undefined
               }
             />
@@ -1823,7 +1842,6 @@ export default function BridgeForm({
         <RefundDialog
           coordinatorOrderId={order.id}
           userAddress={ethAddress as Address}
-          coordinatorOrderId={order.id}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}
           amountWei={order.src.amount ?? '0'}

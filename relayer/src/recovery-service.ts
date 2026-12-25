@@ -319,17 +319,9 @@ export class RecoveryService {
         this.log(
           `recovery-service: row ${record.key} confirmed on-chain — patching to succeeded`
         );
-        // Forget the old record so submit() can create a fresh one.
-        this.tracker.forget(record.key);
-        // Re-submit with an executor that immediately resolves with the
-        // original result so the duplicate gate is armed.
-        await this.tracker.submit(record.action, () =>
-          Promise.resolve({
-            txHash: record.txHash ?? extractTxHash(record.result) ?? "",
-            network: record.network,
-            broadcast: async () => record.result
-          })
-        );
+        // Mark the existing record succeeded in place: no executor runs and
+        // no second broadcast happens, but the duplicate gate stays armed.
+        this.tracker.markSucceeded(record.action, record.result);
         report.alreadyConfirmed.push(record.key);
         break;
       }

@@ -19,18 +19,6 @@ export const STATUS_TO_STEP: Record<OrderStatus, number> = {
 };
 
 /**
- * Validates that a response for `responseOrderId` should replace current order,
- * ignoring any late response for an older or different order id.
- */
-export function isResponseForCurrentOrder(
-  currentOrderId: string | null,
-  responseOrderId: string
-): boolean {
-  if (!currentOrderId) return false;
-  return currentOrderId.trim().toLowerCase() === responseOrderId.trim().toLowerCase();
-}
-
-/**
  * Manages request sequencing and tracks current order id to reject
  * out-of-order or late arriving responses.
  */
@@ -322,10 +310,6 @@ export function clearActiveOrder(): void {
   if (typeof window !== 'undefined') window.localStorage.removeItem(ACTIVE_ORDER_KEY);
 }
 
-export function isResponseForCurrentOrder(requestedId: string | null, responseId: string): boolean {
-  return requestedId !== null && requestedId === responseId;
-}
-
 export function isOrderStale(order: RecoveredOrder): boolean {
   return String(order.status).toLowerCase() === 'failed';
 }
@@ -341,4 +325,27 @@ export async function checkOrderFreshness(id: string): Promise<{
   const order = body.order ?? body.transaction;
   if (!order) throw new Error('Freshness check returned no order');
   return { order, isStale: isOrderStale(order) };
+}
+
+
+export async function fetchOrderById(
+  id: string,
+  options?: { baseUrl?: string; signal?: AbortSignal }
+): Promise<RecoveredOrder | null> {
+  const base = (options?.baseUrl ?? (import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || ''))).replace(/\/+$/, '');
+  const response = await fetch(`${base}/api/orders/${encodeURIComponent(id)}`, {
+    signal: options?.signal,
+  });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Order lookup failed: ${response.status}`);
+  const body = await response.json() as { order?: RecoveredOrder; transaction?: RecoveredOrder } & RecoveredOrder;
+  return body.order ?? body.transaction ?? (body as RecoveredOrder);
+}
+
+export function resolveApiBaseUrl(): string {
+  return import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
+}
+
+export function isResponseForCurrentOrder(requestedId: string | null, responseId: string): boolean {
+  return requestedId !== null && requestedId === responseId;
 }

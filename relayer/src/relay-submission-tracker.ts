@@ -1136,6 +1136,7 @@ export class RelaySubmissionTracker {
       return false;
     }
     this.records.delete(key);
+    this.inflight.delete(key);
     this.persist();
     return true;
   }
