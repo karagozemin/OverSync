@@ -42,9 +42,41 @@ export interface EventQuery {
   };
   limit?: number;
   offset?: number;
+  /** Opt-in keyset cursor. String cursors are opaque and are recommended. */
+  cursor?: string | EventHistoryCursor | null;
+  /** Explicit opt-in for cursor mode on the first page (cursor may be omitted). */
+  cursorMode?: boolean;
   sortBy?: 'timestamp' | 'eventType' | 'orderHash';
   sortOrder?: 'asc' | 'desc';
   includeMetadata?: boolean;
+}
+
+export interface EventHistoryCursor {
+  timestamp: number;
+  eventId: string;
+  filters: string;
+}
+
+export type EventHistoryCursorRejection =
+  | 'malformed'
+  | 'unsupported_version'
+  | 'filter_mismatch';
+
+export type EventHistoryCursorOutcome =
+  | { ok: true; cursor: EventHistoryCursor }
+  | { ok: false; reason: EventHistoryCursorRejection; message: string };
+
+export interface EventHistoryPage {
+  events: EventMessage[];
+  pagination: {
+    total: number;
+    limit: number;
+    offset: number;
+    hasMore: boolean;
+    nextCursor: string | null;
+  };
+  /** Present and typed for opt-in cursor queries; offset queries remain unchanged. */
+  cursorOutcome?: EventHistoryCursorOutcome;
 }
 
 // Event statistics
@@ -66,6 +98,22 @@ export interface EventStatistics {
     eventCount: number;
     lastActivity: number;
   }>;
+}
+
+export interface EventIndexConsistencyReport {
+  indexingEnabled: boolean;
+  consistent: boolean;
+  retainedEvents: number;
+  indexedEntries: number;
+  missing: { count: number; eventIds: string[]; truncated: boolean };
+  stale: { count: number; eventIds: string[]; truncated: boolean };
+  duplicated: { count: number; eventIds: string[]; truncated: boolean };
+}
+
+export interface EventIndexRepairResult {
+  repaired: boolean;
+  before: EventIndexConsistencyReport;
+  after: EventIndexConsistencyReport;
 }
 
 // Event batch for efficient processing
@@ -97,29 +145,87 @@ export interface EventReplayConfig {
   callback: (event: EventMessage) => void;
 }
 
-/**
- * Consistency of the in-memory indexes against the retained event set,
- * keyed by stable event ID (issue #544). Counts are exact entry counts;
- * the event ID samples are bounded by `maxReportedIds`.
- */
-export interface EventIndexConsistencyReport {
-  indexingEnabled: boolean;
-  consistent: boolean;
-  retainedEvents: number;
-  indexedEntries: number;
-  /** Index entries that should exist for retained events but do not. */
-  missing: { count: number; eventIds: string[]; truncated: boolean };
-  /** Index entries pointing at events that are no longer retained (or filed under a wrong key). */
-  stale: { count: number; eventIds: string[]; truncated: boolean };
-  /** Extra copies of an index entry beyond the one expected copy. */
-  duplicated: { count: number; eventIds: string[]; truncated: boolean };
+const EVENT_CURSOR_VERSION = 1;
+
+function normalizeFilterValue(values: readonly (string | number)[] | undefined): (string | number)[] {
+  if (!values) return [];
+  return [...new Set(values.map(value => typeof value === 'number' ? value : value.trim()))]
+    .sort((a, b) => String(a).localeCompare(String(b)));
 }
 
-export interface EventIndexRepairResult {
-  /** False when indexes were already consistent (or indexing is disabled): a no-op. */
-  repaired: boolean;
-  before: EventIndexConsistencyReport;
-  after: EventIndexConsistencyReport;
+/** A stable, canonical description of every filter that affects a stream page. */
+export function normalizeEventFilters(query: EventQuery): string {
+  return JSON.stringify({
+    eventTypes: normalizeFilterValue(query.eventTypes as unknown as (string | number)[]),
+    orderHashes: normalizeFilterValue(query.orderHashes),
+    resolvers: normalizeFilterValue(query.resolvers),
+    chainIds: normalizeFilterValue(query.chainIds),
+    timeRange: query.timeRange
+      ? [Math.trunc(query.timeRange.start), Math.trunc(query.timeRange.end)]
+      : null
+  });
+}
+
+export function encodeEventHistoryCursor(
+  timestamp: number,
+  eventId: string,
+  query: EventQuery
+): string {
+  const payload = {
+    v: EVENT_CURSOR_VERSION,
+    t: Math.trunc(timestamp),
+    e: eventId,
+    f: normalizeEventFilters(query)
+  };
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+export function decodeEventHistoryCursor(raw: unknown): EventHistoryCursor | null {
+  if (typeof raw !== 'string' || raw.length === 0) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
+    if (parsed.v !== EVENT_CURSOR_VERSION) return null;
+    if (typeof parsed.t !== 'number' || !Number.isInteger(parsed.t)) return null;
+    if (typeof parsed.e !== 'string' || parsed.e.length === 0) return null;
+    if (typeof parsed.f !== 'string') return null;
+    return { timestamp: parsed.t, eventId: parsed.e, filters: parsed.f };
+  } catch {
+    return null;
+  }
+}
+
+export function validateEventHistoryCursor(
+  raw: unknown,
+  query: EventQuery
+): { ok: true; cursor: EventHistoryCursor } | { ok: false; reason: EventHistoryCursorRejection; message: string } {
+  if (typeof raw === 'object' && raw !== null) {
+    const candidate = raw as Partial<EventHistoryCursor>;
+    if (!Number.isInteger(candidate.timestamp) || typeof candidate.eventId !== 'string' ||
+        typeof candidate.filters !== 'string') {
+      return { ok: false, reason: 'malformed', message: 'Cursor is malformed' };
+    }
+  }
+
+  const cursor = typeof raw === 'object' && raw !== null
+    ? raw as EventHistoryCursor
+    : decodeEventHistoryCursor(raw);
+  if (!cursor) {
+    if (typeof raw === 'string') {
+      try {
+        const parsed = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8')) as Record<string, unknown>;
+        if (parsed && parsed.v !== EVENT_CURSOR_VERSION) {
+          return { ok: false, reason: 'unsupported_version', message: 'Cursor version is not supported' };
+        }
+      } catch {
+        // malformed is handled below
+      }
+    }
+    return { ok: false, reason: 'malformed', message: 'Cursor is malformed' };
+  }
+  if (cursor.filters !== normalizeEventFilters(query)) {
+    return { ok: false, reason: 'filter_mismatch', message: 'Cursor filters do not match this query' };
+  }
+  return { ok: true, cursor };
 }
 
 export class EventHistoryManager {
@@ -190,43 +296,67 @@ export class EventHistoryManager {
   /**
    * Query events with filtering and pagination
    */
-  queryEvents(query: EventQuery): {
-    events: EventMessage[];
-    pagination: {
-      total: number;
-      limit: number;
-      offset: number;
-      hasMore: boolean;
-    };
-  } {
-    let events: EventMessage[] = [];
+  queryEvents(query: EventQuery): EventHistoryPage {
+    const limit = query.limit || 100;
+    const offset = query.offset || 0;
+    const cursorMode = query.cursorMode === true ||
+      (query.cursor !== undefined && query.cursor !== null);
 
-    // Use index for efficient querying if possible
-    if (this.config.indexingEnabled) {
-      events = this.queryFromIndex(query);
-    } else {
-      events = this.queryFromMemory(query);
+    let cursorValidation: EventHistoryCursorOutcome | undefined;
+    let cursor: EventHistoryCursor | undefined;
+    if (cursorMode && query.cursor !== undefined && query.cursor !== null) {
+      cursorValidation = validateEventHistoryCursor(query.cursor, query);
+      if (!cursorValidation.ok) {
+        return {
+          events: [],
+          pagination: { total: 0, limit, offset, hasMore: false, nextCursor: null },
+          cursorOutcome: cursorValidation
+        };
+      }
+      cursor = cursorValidation.cursor;
     }
 
-    // Apply additional filters
-    events = this.applyFilters(events, query);
+    // The indexed candidate and in-memory scan must finish through the same
+    // filter/sort implementation, so enabled and disabled indexing stay equal.
+    const candidates = this.config.indexingEnabled
+      ? this.queryFromIndex(query)
+      : this.queryFromMemory(query);
+    let events = this.applyFilters(candidates, query);
+    const sortOrder = query.sortOrder || 'desc';
+    events = this.sortEvents(events, query.sortBy || 'timestamp', sortOrder);
 
-    // Sort events
-    events = this.sortEvents(events, query.sortBy || 'timestamp', query.sortOrder || 'desc');
+    if (cursor) {
+      events = events.filter(event =>
+        event.timestamp < cursor!.timestamp ||
+        (event.timestamp === cursor!.timestamp && event.eventId < cursor!.eventId)
+      );
+    }
 
-    // Apply pagination
-    const offset = query.offset || 0;
-    const limit = query.limit || 100;
-    const paginatedEvents = events.slice(offset, offset + limit);
+    // Fetch limit + 1 so hasMore and nextCursor describe the actual stream.
+    const paginatedEvents = cursorMode
+      ? events.slice(0, limit + 1)
+      : events.slice(offset, offset + limit);
+    const hasMore = cursorMode
+      ? paginatedEvents.length > limit
+      : offset + limit < events.length;
+    const page = hasMore && cursorMode
+      ? paginatedEvents.slice(0, limit)
+      : paginatedEvents;
+    const last = page[page.length - 1];
+    const nextCursor = cursorMode && hasMore && last
+      ? encodeEventHistoryCursor(last.timestamp, last.eventId, query)
+      : null;
 
     return {
-      events: paginatedEvents,
+      events: page,
       pagination: {
         total: events.length,
         limit,
-        offset,
-        hasMore: offset + limit < events.length
-      }
+        offset: cursorMode ? 0 : offset,
+        hasMore,
+        nextCursor
+      },
+      cursorOutcome: cursorValidation
     };
   }
 
@@ -637,11 +767,18 @@ export class EventHistoryManager {
   // Private methods
 
   private queryFromIndex(query: EventQuery): EventMessage[] {
-    let result: Set<EventMessage> | null = null;
-    const intersect = (events: EventMessage[]) => {
-      const set = new Set(events);
-      result = result === null ? set : new Set([...result].filter((e) => set.has(e)));
+    let events: EventMessage[] = [];
+    const hasFilter =
+      (query.orderHashes?.length ?? 0) > 0 ||
+      (query.eventTypes?.length ?? 0) > 0 ||
+      (query.resolvers?.length ?? 0) > 0 ||
+      (query.chainIds?.length ?? 0) > 0;
+
+    const intersect = (candidates: EventMessage[]) => {
+      events = events.length === 0 ? candidates : events.filter((event) => candidates.includes(event));
     };
+
+    // Use most selective index first
     if (query.orderHashes && query.orderHashes.length > 0) {
       intersect(query.orderHashes.flatMap((hash) => this.eventIndex.byOrderHash.get(hash) || []));
     }
@@ -652,12 +789,15 @@ export class EventHistoryManager {
       intersect(query.resolvers.flatMap((resolver) => this.eventIndex.byResolver.get(resolver) || []));
     }
     if (query.chainIds && query.chainIds.length > 0) {
-      intersect(query.chainIds.flatMap((chainId) => this.eventIndex.byChainId.get(chainId) || []));
+      const chainEvents = query.chainIds.flatMap(chainId => 
+        this.eventIndex.byChainId.get(chainId) || []
+      );
+      events = events.length === 0 ? chainEvents : events.filter(e => chainEvents.includes(e));
     }
-    // No index filter supplied: every retained event is a candidate. A
-    // supplied filter that matches nothing must stay empty, never widen
-    // back to the full retained set.
-    return result === null ? [...this.memoryEvents] : [...result];
+
+    if (!hasFilter) return [...this.memoryEvents];
+    // Candidate deduplication. Filters are then enforced by applyFilters.
+    return [...new Map(events.map(event => [event.eventId, event])).values()];
   }
 
   private queryFromMemory(query: EventQuery): EventMessage[] {
@@ -671,14 +811,14 @@ export class EventHistoryManager {
           (!event.metadata.orderHash || !query.orderHashes.includes(event.metadata.orderHash))) {
         return false;
       }
-      
+
       if (query.resolvers &&
           (!event.metadata.resolver || !query.resolvers.includes(event.metadata.resolver))) {
         return false;
       }
       
       if (query.chainIds &&
-          (!event.metadata.chainId || !query.chainIds.includes(event.metadata.chainId))) {
+          (event.metadata.chainId === undefined || !query.chainIds.includes(event.metadata.chainId))) {
         return false;
       }
       
@@ -692,20 +832,15 @@ export class EventHistoryManager {
   }
 
   private applyFilters(events: EventMessage[], query: EventQuery): EventMessage[] {
-    // Re-apply every filter (including the non-indexed time range) so the
-    // indexed and direct paths return the same retained set, and dedupe
-    // entries a drifted index may have duplicated.
-    const seen = new Set<EventMessage>();
-    return events.filter((event) => {
-      if (seen.has(event)) return false;
-      seen.add(event);
-      if (query.eventTypes && !query.eventTypes.includes(event.eventType)) return false;
-      if (query.orderHashes &&
+    return events.filter(event => {
+      if (query.eventTypes && query.eventTypes.length > 0 &&
+          !query.eventTypes.includes(event.eventType)) return false;
+      if (query.orderHashes && query.orderHashes.length > 0 &&
           (!event.metadata.orderHash || !query.orderHashes.includes(event.metadata.orderHash))) return false;
-      if (query.resolvers &&
+      if (query.resolvers && query.resolvers.length > 0 &&
           (!event.metadata.resolver || !query.resolvers.includes(event.metadata.resolver))) return false;
-      if (query.chainIds &&
-          (!event.metadata.chainId || !query.chainIds.includes(event.metadata.chainId))) return false;
+      if (query.chainIds && query.chainIds.length > 0 &&
+          (event.metadata.chainId === undefined || !query.chainIds.includes(event.metadata.chainId))) return false;
       if (query.timeRange &&
           (event.timestamp < query.timeRange.start || event.timestamp > query.timeRange.end)) return false;
       return true;
@@ -736,7 +871,12 @@ export class EventHistoryManager {
       }
 
       const comparison = aValue < bValue ? -1 : aValue > bValue ? 1 : 0;
-      return sortOrder === 'asc' ? comparison : -comparison;
+      if (comparison !== 0) return sortOrder === 'asc' ? comparison : -comparison;
+      if (sortBy === 'timestamp') {
+        const idComparison = a.eventId.localeCompare(b.eventId);
+        return sortOrder === 'asc' ? idComparison : -idComparison;
+      }
+      return 0;
     });
   }
 

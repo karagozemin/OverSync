@@ -599,6 +599,10 @@ export class RelaySubmissionTracker {
     return computeSubmissionKey(action);
   }
 
+  fingerprint(action: RelayAction): string {
+    return computeSubmissionKey(action);
+  }
+
   getRecord(actionOrKey: RelayAction | string): SubmissionRecord | undefined {
     const key = typeof actionOrKey === 'string' ? actionOrKey : computeSubmissionKey(actionOrKey);
     return this.records.get(key);
@@ -1132,6 +1136,7 @@ export class RelaySubmissionTracker {
       return false;
     }
     this.records.delete(key);
+    this.inflight.delete(key);
     this.persist();
     return true;
   }

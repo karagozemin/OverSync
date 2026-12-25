@@ -204,7 +204,7 @@ export function isOrderStale(
   const now = options?.now ?? Date.now();
 
   // Check timelock expiration on source or destination leg
-  const srcTimelock = order.src?.timelock;
+  const srcTimelock = (order as any)?.src?.timelock;
   if (srcTimelock && srcTimelock > 0) {
     const srcTimelockMs = srcTimelock > 1e11 ? srcTimelock : srcTimelock * 1000;
     if (now >= srcTimelockMs && order.status !== 'completed') {
@@ -212,7 +212,7 @@ export function isOrderStale(
     }
   }
 
-  const dstTimelock = order.dst?.timelock;
+  const dstTimelock = (order as any)?.dst?.timelock;
   if (dstTimelock && dstTimelock > 0) {
     const dstTimelockMs = dstTimelock > 1e11 ? dstTimelock : dstTimelock * 1000;
     if (now >= dstTimelockMs && order.status !== 'completed') {
@@ -221,8 +221,9 @@ export function isOrderStale(
   }
 
   // Check optional age limit if provided
-  if (options?.maxAgeMs && order.updatedAt) {
-    const updatedAtMs = order.updatedAt > 1e11 ? order.updatedAt : order.updatedAt * 1000;
+  if (options?.maxAgeMs && (order as any).updatedAt) {
+    const updatedAt = (order as any).updatedAt as number;
+    const updatedAtMs = updatedAt > 1e11 ? updatedAt : updatedAt * 1000;
     if (now - updatedAtMs > options.maxAgeMs) {
       return true;
     }

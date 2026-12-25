@@ -319,7 +319,9 @@ export class RecoveryService {
         this.log(
           `recovery-service: row ${record.key} confirmed on-chain — patching to succeeded`
         );
-        this.tracker.markSucceeded(record.key, record.result);
+        // Mark the existing record succeeded in place: no executor runs and
+        // no second broadcast happens, but the duplicate gate stays armed.
+        this.tracker.markSucceeded(record.action, record.result);
         report.alreadyConfirmed.push(record.key);
         break;
       }

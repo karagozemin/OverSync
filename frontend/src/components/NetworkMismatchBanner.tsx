@@ -1,10 +1,9 @@
 import { useState } from 'react';
 import type { NetworkModeState } from '../lib/useNetworkMode';
-import {
-  isMainnetEnabled,
-  STELLAR_MAINNET_PASSPHRASE,
-  STELLAR_TESTNET_PASSPHRASE,
-} from '../config/networks';
+import { isMainnetEnabled } from '../config/networks';
+
+const STELLAR_MAINNET_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
+const STELLAR_TESTNET_PASSPHRASE = 'Test SDF Network ; September 2015';
 
 import type { RecoveredOrder } from '../lib/orderRecovery';
 

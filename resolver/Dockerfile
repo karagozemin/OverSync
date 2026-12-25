@@ -1,23 +1,22 @@
 FROM node:22-alpine AS builder
-WORKDIR /app
-RUN corepack enable && corepack prepare pnpm@8.15.0 --activate
 
+WORKDIR /workspace
+
+RUN corepack enable
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY packages/sdk/package.json packages/sdk/package.json
-COPY packages/sdk/tsconfig.json packages/sdk/tsconfig.json
-COPY packages/sdk/src packages/sdk/src
-COPY resolver/package.json resolver/package.json
-COPY resolver/tsconfig.json resolver/tsconfig.json
-COPY resolver/src resolver/src
-
-RUN pnpm install --frozen-lockfile --filter @oversync/resolver...
-RUN pnpm --filter @oversync/sdk build
-RUN pnpm --filter @oversync/resolver build
-RUN pnpm deploy --filter @oversync/resolver --prod /app/deploy
+COPY packages ./packages
+COPY resolver ./resolver
+RUN corepack pnpm install --frozen-lockfile --filter @oversync/resolver... --filter !@oversync/contracts
+RUN corepack pnpm --filter @oversync/sdk build
+RUN corepack pnpm --filter @oversync/resolver build
+RUN corepack pnpm --filter @oversync/resolver deploy --prod /app
 
 FROM node:22-alpine AS runtime
+
 WORKDIR /app
-COPY --from=builder /app/deploy ./
+
+ENV NODE_ENV=production
+COPY --from=builder /app ./
 # Standard OCI labels (issue #400). Declared after the last RUN so a new
 # revision does not invalidate cached layers. CI overrides the defaults with
 # --build-arg; enforced by scripts/lib/dockerfile-oci-labels.mjs.

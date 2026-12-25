@@ -1,28 +1,6 @@
-/**
- * AuditGateTimeline
- *
- * Read-only evidence surface for SCF reviewers and investors. Renders the
- * current launch gates (testnet v2, resolver onboarding, fuzz/differential
- * testing, external audit, multisig/governance readiness, mainnet v2
- * enablement) with honest labels and dates.
- *
- * Design constraints (do not relax without product review):
- *  - Status labels are limited to: complete | in progress | planned | blocked.
- *    Honest is more important than optimistic.
- *  - Missing dates render as "TBD" rather than invented calendar points.
- *  - Copy must never imply mainnet v2 is live before audit passes. Even the
- *    mainnet gate stays at "planned" until an audit report is public, per
- *    the project's audit-first commitment in ROADMAP.md.
- *  - No interactive controls: this is an investor/SCF evidence surface, not a
- *    flow surface. Bridge execution / settlement behaviour is intentionally
- *    untouched.
- *
- * Data is sourced manually from ROADMAP.md for now; if it grows, lift into
- * a top-level config module alongside the rest of the SCF evidence.
- */
-
-import { useCallback, useEffect, useReducer, useRef } from 'react';
-import { Calendar, Check, Clock, ShieldAlert } from 'lucide-react';
+import { useEffect, useReducer, useRef, useCallback, useState } from 'react';
+import { useOrder } from '../hooks/useOrder';
+import { Check, Clock, Calendar, ShieldAlert } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 
 export type GateStatus = 'complete' | 'in_progress' | 'planned' | 'blocked';
@@ -162,12 +140,17 @@ export interface AuditGateTimelineProps {
   gates?: readonly AuditGate[];
   /** Show the introduction line above the timeline. Defaults to true. */
   showIntro?: boolean;
+  orderId?: string;
 }
 
-export default function AuditGateTimeline({
+function AuditGateTimelineComponent({
   gates = AUDIT_GATES,
   showIntro = true,
+  orderId,
 }: AuditGateTimelineProps) {
+  if (orderId) {
+    return <LegacyAuditTimeline orderId={orderId} />;
+  }
   return (
     <section
       className="surface-panel rounded-2xl p-6 md:p-8"
@@ -319,7 +302,7 @@ export type OrderTimelineAction =
   | { type: 'local'; step: OrderTimelineStep }
   | { type: 'order'; orderId: string; status: string };
 
-export function initialOrderTimeline(orderId: string | null = null): OrderTimelineState {
+export function initialOrderTimeline(orderId: string): OrderTimelineState {
   return { orderId, completed: [], pending: [], error: null };
 }
 
@@ -438,6 +421,58 @@ export function OrderStatusTimeline({ orderId, fetchOrder }: OrderStatusTimeline
       </ol>
     </section>
   );
+};
+
+
+const LEGACY_STATUS_TO_STEP: Record<string, number> = {
+  announced: 0,
+  src_locked: 1,
+  dst_locked: 2,
+  secret_revealed: 3,
+  completed: 4,
+};
+
+const LEGACY_STEPS = [
+  { id: 0, label: 'Initiate' },
+  { id: 1, label: 'Escrow' },
+  { id: 2, label: 'Secret' },
+  { id: 3, label: 'Claim' },
+  { id: 4, label: 'Complete' },
+];
+
+function LegacyAuditTimeline({ orderId }: { orderId: string }) {
+  const { order, error } = useOrder(orderId);
+  const [currentStep, setCurrentStep] = useState<number>(0);
+
+  useEffect(() => {
+    if (error) return;
+    if (!order) return;
+    const newStep = LEGACY_STATUS_TO_STEP[order.status as string];
+    if (newStep !== undefined && newStep > currentStep) {
+      setCurrentStep(newStep);
+    }
+  }, [order, error, currentStep]);
+
+  const unknown = !!order && !(order.status in LEGACY_STATUS_TO_STEP);
+
+  return (
+    <div className="audit-gate-timeline">
+      {LEGACY_STEPS.map((step) => {
+        const status =
+          step.id < currentStep
+            ? 'complete'
+            : step.id === currentStep
+              ? (unknown ? 'error' : 'current')
+              : 'pending';
+        return (
+          <div key={step.id} className={`timeline-step ${status}`}>
+            <span>{step.label}</span>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
-export { OrderStatusTimeline as AuditGateTimeline } from "./OrderStatusTimeline";
+export default AuditGateTimelineComponent;
+export const AuditGateTimeline = AuditGateTimelineComponent;

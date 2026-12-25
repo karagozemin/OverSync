@@ -1,7 +1,12 @@
 import type { FreshnessResult } from '../lib/orderFreshness';
 
 interface Props {
-  freshness: FreshnessResult;
+  freshness?: FreshnessResult;
+  order?: unknown;
+  isStale?: boolean;
+  freshnessError?: string | null;
+  onRetry?: () => void;
+  isRetrying?: boolean;
 }
 
 /**
@@ -16,23 +21,46 @@ interface Props {
  *   • No action required from the user unless they can refund
  *   • Visually distinct from the refund buttons (different palette)
  */
-export default function OrderStaleBanner({ freshness }: Props) {
-  if (freshness.label === 'fresh') return null;
+export default function OrderStaleBanner({
+  freshness,
+  isStale,
+  freshnessError,
+  onRetry,
+  isRetrying,
+}: Props) {
+  if (freshnessError) {
+    return (
+      <div role="alert" className="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+        <p>Could not verify order freshness: {freshnessError}</p>
+        <p>The restored order is still displayed; claim and refund actions are disabled until freshness can be verified.</p>
+        {onRetry && (
+          <button type="button" disabled={isRetrying} onClick={onRetry} className="mt-2 underline">
+            {isRetrying ? 'Retrying...' : 'Retry freshness'}
+          </button>
+        )}
+      </div>
+    );
+  }
+  if (freshness) {
+    if (freshness.label === 'fresh') return null;
 
-  const config = BANNER_CONFIG[freshness.label];
+    const config = BANNER_CONFIG[freshness.label];
 
-  return (
-    <div
-      className={`mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${config.classes}`}
-      role="status"
-      aria-live="polite"
-    >
-      <span className="mt-px shrink-0 text-base leading-none" aria-hidden="true">
-        {config.icon}
-      </span>
-      <p className="leading-snug">{freshness.hint}</p>
-    </div>
-  );
+    return (
+      <div className={`mt-3 flex items-start gap-2 rounded-xl border px-3 py-2 text-xs ${config.classes}`} role="status" aria-live="polite">
+        <span className="mt-px shrink-0 text-base leading-none" aria-hidden="true">{config.icon}</span>
+        <p className="leading-snug">{freshness.hint}</p>
+      </div>
+    );
+  }
+  if (isStale) {
+    return (
+      <div role="alert" className="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+        Order is stale or expired. Claim and refund actions are disabled until the order is refreshed.
+      </div>
+    );
+  }
+  return null;
 }
 
 // ─── Per-label visual config ──────────────────────────────────────────────────

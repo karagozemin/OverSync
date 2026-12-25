@@ -44,6 +44,7 @@ export async function runCommand(opts: RunOptions = {}): Promise<void> {
   if (networkAgreement.status === "warn") {
     log.warn({ reason: networkAgreement.detail }, "Could not verify coordinator network agreement");
   }
+  await checkDeploymentAddresses(cfg);
 
   // Run preflight check in warning mode
   const preflightResults = await checkPreflight();

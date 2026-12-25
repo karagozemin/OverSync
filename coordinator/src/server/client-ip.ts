@@ -9,7 +9,7 @@ export interface TrustedProxyPolicy {
 }
 
 export function normalizeIp(raw: string): string | undefined {
-  let value = raw.trim();
+  let value = raw?.trim() ?? "";
   if (value.startsWith('"') && value.endsWith('"')) value = value.slice(1, -1);
   const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(value);
   const withPort = /^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$/.exec(value);
@@ -23,9 +23,8 @@ export function normalizeIp(raw: string): string | undefined {
   const normalized = new URL(`http://[${value}]`).hostname.slice(1, -1);
   const mapped = /^::ffff:([0-9a-f]+):([0-9a-f]+)$/.exec(normalized);
   if (!mapped) return normalized;
-  const highHex = mapped[1];
-  const lowHex = mapped[2];
-  if (!highHex || !lowHex) return undefined;
+  const [, highHex, lowHex] = mapped;
+  if (!highHex || !lowHex) return normalized;
   const high = Number.parseInt(highHex, 16);
   const low = Number.parseInt(lowHex, 16);
   return [high >> 8, high & 255, low >> 8, low & 255].join(".");

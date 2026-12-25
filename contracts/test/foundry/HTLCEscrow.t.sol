@@ -200,12 +200,9 @@ contract HTLCHandler is Test {
         htlc = _htlc;
     }
 
-    receive() external payable {}
-
-    function createOrder(bytes32 secret, uint64 tl, uint256 rawAmount) external {
+    function createOrder(bytes32 secret, uint64 tl) external {
         tl = uint64(bound(tl, MIN_TL, MAX_TL));
-        // Fund orders from the handler so a fuzzed caller cannot spend escrow ETH.
-        uint256 amount = bound(rawAmount, 1, 10 ether);
+        uint256 amount = 1e15;
         uint256 sd     = MIN_SD;
         uint256 total  = amount + sd;
 

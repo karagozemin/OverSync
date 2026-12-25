@@ -1,9 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { useOrder } from '../hooks/useOrder';
-import type { RecoveredOrderStatus } from '../lib/orderRecovery';
 
 // Map coordinator statuses to timeline steps
-const STATUS_TO_STEP: Partial<Record<RecoveredOrderStatus, number>> = {
+const STATUS_TO_STEP: Partial<Record<string, number>> = {
   announced: 0,
   src_locked: 1,
   dst_locked: 2,

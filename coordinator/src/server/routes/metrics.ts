@@ -1,5 +1,9 @@
 import { Router } from "express";
-import { registry, refreshOrderMetricsGauges } from "../../metrics.js";
+import {
+  registry,
+  publishRejectedTransitionMetrics,
+  markRejectedTransitionMetricsReadFailed
+} from "../../metrics.js";
 import type { OrderService } from "../../services/order-service.js";
 
 export function metricsRoutes(orders?: OrderService): Router {
@@ -7,10 +11,13 @@ export function metricsRoutes(orders?: OrderService): Router {
 
   router.get("/metrics", async (_req, res) => {
     try {
-      // Refresh the bounded order gauges from the store on every scrape so
-      // stages/directions absent from the database are reported as 0.
       if (orders) {
-        await refreshOrderMetricsGauges(orders);
+        try {
+          const summary = await orders.getRejectedTransitionSummary();
+          publishRejectedTransitionMetrics(summary);
+        } catch {
+          markRejectedTransitionMetricsReadFailed();
+        }
       }
       res.set("Content-Type", registry.contentType);
       res.end(await registry.metrics());

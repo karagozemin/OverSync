@@ -12,7 +12,6 @@
 import { Link } from 'react-router-dom';
 import { ArrowLeft, FileText, ShieldCheck } from 'lucide-react';
 import AuditGateTimeline from '../components/AuditGateTimeline';
-import RouteAvailabilityView from '../components/RouteAvailabilityView';
 import TestnetTractionCard from '../components/TestnetTractionCard';
 
 export default function LaunchReadinessSurface() {
@@ -53,10 +52,6 @@ export default function LaunchReadinessSurface() {
 
         <div className="mt-10">
           <TestnetTractionCard />
-        </div>
-
-        <div className="mt-10">
-          <RouteAvailabilityView />
         </div>
 
         <AuditGateTimeline />

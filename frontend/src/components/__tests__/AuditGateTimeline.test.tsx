@@ -2,8 +2,6 @@ import React from 'react';
 import { render, screen } from '@testing-library/react';
 import { AuditGateTimeline } from '../AuditGateTimeline';
 import { useOrder } from '../../hooks/useOrder';
-import { vi } from 'vitest';
-import type { RecoveredOrder } from '../../lib/orderRecovery';
 
 // Mock the useOrder hook
 vi.mock('../../hooks/useOrder');

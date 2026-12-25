@@ -1,31 +1,29 @@
 import { useEffect, useState } from 'react';
-import { fetchOrderById, type RecoveredOrder } from '../lib/orderRecovery';
 
-export function useOrder(orderId: string) {
-  const [result, setResult] = useState<{
-    id: string;
-    order: RecoveredOrder | null;
-    error: unknown;
-  }>();
+export function useOrder(orderId: string): {
+  order: { status: string } | null;
+  error: Error | null;
+} {
+  const [order, setOrder] = useState<{ status: string } | null>(null);
+  const [error, setError] = useState<Error | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const poll = async () => {
-      try {
-        const order = await fetchOrderById(orderId, { signal: controller.signal });
-        if (!controller.signal.aborted) setResult({ id: orderId, order, error: null });
-      } catch (error) {
-        if (!controller.signal.aborted) setResult({ id: orderId, order: null, error });
-      }
-      if (!controller.signal.aborted) timer = window.setTimeout(poll, 5_000);
-    };
-    let timer: number | undefined;
-    void poll();
+    if (!orderId) return;
+    let cancelled = false;
+    const base = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
+    fetch(`${base}/api/orders/${encodeURIComponent(orderId)}`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`Order request failed: ${response.status}`);
+        const body = await response.json() as { order?: { status: string } };
+        if (!cancelled) setOrder(body.order ?? null);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err : new Error(String(err)));
+      });
     return () => {
-      controller.abort();
-      window.clearTimeout(timer);
+      cancelled = true;
     };
   }, [orderId]);
 
-  return result?.id === orderId ? result : { order: null, error: null };
+  return { order, error };
 }

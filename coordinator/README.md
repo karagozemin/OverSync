@@ -168,73 +168,35 @@ The schema in `coordinator/migrations/` is applied automatically on startup.
 All migrations are idempotent, so it's safe to run the coordinator against
 an existing database.
 
-## Order history
+## Offline daily order report
 
-`GET /api/orders/history` returns one address's orders, newest first
-(`createdAt`, then `id`, both descending).
+The reporting command reads only the persisted database and never starts chain listeners:
 
-| Query parameter | Meaning |
-|-----------------|---------|
-| `address` | Required. Matches either leg of the order. `eth` and `stellar` are accepted as aliases. |
-| `direction` | Optional. `eth_to_xlm` or `xlm_to_eth`. Omit it for both directions. |
-| `limit` | Optional page size, 1 to 200. Defaults to 50. |
-| `cursor` | Optional. The `nextCursor` of the previous page, passed back unchanged. |
-| `network` | Optional. Must match the coordinator's network when present. |
-
-The direction filter runs in the database query, before the limit, so
-`limit`, `count` and `hasMore` all refer to matching orders only.
-
-### Two-page example
-
-A wallet has three `xlm_to_eth` orders, mixed in with `eth_to_xlm` ones.
-(Orders are abbreviated here.)
-
-```http
-GET /api/orders/history?address=0x1111...&direction=xlm_to_eth&limit=2
+```bash
+cd coordinator
+pnpm report:daily --from 2026-12-20 --to 2026-12-21 --format json
+pnpm report:daily --from 2026-12-20 --to 2026-12-21 --format csv
 ```
 
-```json
-{
-  "transactions": [
-    { "id": "8888...", "direction": "xlm_to_eth", "createdAt": 1700000000 },
-    { "id": "6666...", "direction": "xlm_to_eth", "createdAt": 1700000000 }
-  ],
-  "pagination": { "limit": 2, "count": 2, "hasMore": true, "nextCursor": "eyJ2Ijoy..." }
-}
+Both formats include explicit UTC days and separate `eth_to_xlm` /
+`xlm_to_eth` counts for creations, completions, refunds, and failures.
+
+## Read-only history consistency check
+
+Use the repository/service API for a bounded, resumable scan:
+
+```ts
+let cursor;
+do {
+  const page = await orders.checkOrderHistoryConsistency(50, cursor);
+  console.log(JSON.stringify(page));
+  cursor = page.nextCursor ?? undefined;
+} while (cursor);
 ```
 
-Repeat the request with the cursor and the **same** `direction`:
-
-```http
-GET /api/orders/history?address=0x1111...&direction=xlm_to_eth&limit=2&cursor=eyJ2Ijoy...
-```
-
-```json
-{
-  "transactions": [
-    { "id": "4444...", "direction": "xlm_to_eth", "createdAt": 1699999999 }
-  ],
-  "pagination": { "limit": 2, "count": 1, "hasMore": false, "nextCursor": null }
-}
-```
-
-### Changing direction
-
-A cursor is bound to the address, network and direction filter it was issued
-for. Changing, adding or removing `direction` while sending an old cursor
-returns `400`:
-
-```json
-{
-  "error": "invalid_cursor",
-  "reason": "direction_mismatch",
-  "message": "Cursor was issued for a different direction filter"
-}
-```
-
-To switch direction, drop the cursor and start again from the first page.
-Cursors issued before the filter existed remain valid for unfiltered requests
-only.
+Diagnostics are aggregate and redacted: `missing_history`,
+`inconsistent_final_state`, and `chronology_error`. Rejected transitions are
+counted separately and never mutate the stored order state.
 
 ## Restart safety (cursors and replay)
 

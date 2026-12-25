@@ -13,7 +13,10 @@ import {
   type OrderTransitionSummary,
   type Direction,
   type Chain,
-  type OrderStatus
+  type OrderStatus,
+  type RejectedTransitionSummary,
+  type DailyOrderCompletionReport,
+  type OrderConsistencyReport
 } from "../persistence/orders-repo.js";
 import {
   ACTION_TARGET_STATUS,
@@ -57,6 +60,51 @@ const HEX32 = /^0x[0-9a-fA-F]{64}$/;
 const ZERO_HASHLOCK = "0x" + "0".repeat(64);
 const HEX_ADDRESS = /^0x[0-9a-fA-F]{40}$/;
 const STELLAR_ADDRESS = /^G[A-Z2-7]{55}$/;
+
+export function serializeDailyOrderReportJson(
+  report: DailyOrderCompletionReport
+): string {
+  return JSON.stringify(report, null, 2);
+}
+
+export function serializeDailyOrderReportCsv(
+  report: DailyOrderCompletionReport
+): string {
+  const headers = [
+    "day",
+    "created_eth_to_xlm",
+    "created_xlm_to_eth",
+    "created_total",
+    "completed_eth_to_xlm",
+    "completed_xlm_to_eth",
+    "completed_total",
+    "refunded_eth_to_xlm",
+    "refunded_xlm_to_eth",
+    "refunded_total",
+    "failed_eth_to_xlm",
+    "failed_xlm_to_eth",
+    "failed_total"
+  ];
+  const rows = report.days.map(day => [
+    day.day,
+    day.created.eth_to_xlm,
+    day.created.xlm_to_eth,
+    day.created.total,
+    day.completed.eth_to_xlm,
+    day.completed.xlm_to_eth,
+    day.completed.total,
+    day.refunded.eth_to_xlm,
+    day.refunded.xlm_to_eth,
+    day.refunded.total,
+    day.failed.eth_to_xlm,
+    day.failed.xlm_to_eth,
+    day.failed.total
+  ]);
+  return [headers.join(","), ...rows.map(row => row.join(","))].join("\n");
+}
+
+export const exportDailyOrderReportJson = serializeDailyOrderReportJson;
+export const exportDailyOrderReportCsv = serializeDailyOrderReportCsv;
 
 /** Writer label used when a caller does not identify itself. */
 export const ORDER_SERVICE_WRITER = "order-service";
@@ -234,21 +282,8 @@ export interface OrderService {
   history(
     address: string,
     limit?: number,
-    before?: { createdAt: number; publicId: string },
-    direction?: Direction,
-    range?: { from?: number; to?: number }
+    before?: { createdAt: number; publicId: string }
   ): Promise<OrderRow[]>;
-  historyPage(
-    address: string,
-    limit: number,
-    before?: { createdAt: number; publicId: string },
-    snapshotId?: number,
-    captureSnapshot?: boolean,
-    direction?: Direction,
-    range?: { from?: number; to?: number }
-  ): Promise<OrderHistoryPage>;
-  /** Newest persisted observation (unix seconds) for the address, or null. */
-  getLatestObservation(address: string): Promise<number | null>;
   getTransitions(publicId: string): Promise<OrderTransitionSummary[]>;
   getDurations(
     publicId: string,
@@ -285,8 +320,6 @@ export interface OrderService {
   recordClaim(input: { publicId: string; txHash: string; writer?: string }): Promise<void>;
   recordRefund(input: { publicId: string; txHash: string; writer?: string }): Promise<void>;
   getOrderMetrics(): Promise<OrderMetrics>;
-  /** Order counts grouped by lifecycle stage and direction (metric labels only). */
-  getOrderCountsByStatusAndDirection(): Promise<OrderCountByStatusDirection[]>;
   markStatus(publicId: string, status: OrderStatus, writer?: string): Promise<void>;
   getSnapshots(): Promise<OrderSnapshot[]>;
   buildClaim(orderId: string, resolverAddress: string): Promise<OrderRow>;
@@ -618,6 +651,27 @@ export class OrderService {
 
   async getOrderMetrics(): Promise<OrderMetrics> {
     return this.repo.getMetrics();
+  }
+
+  async getRejectedTransitionSummary(
+    windowSeconds = 3600,
+    nowSeconds = Math.floor(Date.now() / 1000)
+  ): Promise<RejectedTransitionSummary> {
+    return this.repo.getRejectedTransitionSummary(windowSeconds, nowSeconds);
+  }
+
+  async getDailyOrderCompletionReport(
+    startDay: string,
+    endDay: string
+  ): Promise<DailyOrderCompletionReport> {
+    return this.repo.getDailyOrderCompletionReport(startDay, endDay);
+  }
+
+  async checkOrderHistoryConsistency(
+    limit = 50,
+    before?: { createdAt: number; publicId: string }
+  ): Promise<OrderConsistencyReport> {
+    return this.repo.checkOrderHistoryConsistency(limit, before);
   }
 
   async getOrderCountsByStatusAndDirection(): Promise<OrderCountByStatusDirection[]> {

@@ -37,6 +37,77 @@ export const illegalOrderTransitions = new Counter({
   registers: [registry]
 });
 
+/** Fixed-window rejected-transition aggregates. Gauges are reset on every
+ * scrape so repeated collection cannot increment counts.
+ */
+export const rejectedTransitionsRecent = new Gauge({
+  name: "coordinator_rejected_transitions_recent",
+  help: "Rejected order transitions in the recent fixed window",
+  labelNames: ["category", "code"] as const,
+  registers: [registry]
+});
+
+export const rejectedTransitionsRecentTotal = new Gauge({
+  name: "coordinator_rejected_transitions_recent_total",
+  help: "Total rejected order transitions in the recent fixed window",
+  registers: [registry]
+});
+
+export const rejectedTransitionSummaryReadFailed = new Gauge({
+  name: "coordinator_rejected_transition_summary_read_failed",
+  help: "Whether the latest rejected-transition window read failed",
+  registers: [registry]
+});
+
+export const rejectedTransitionSummaryEmpty = new Gauge({
+  name: "coordinator_rejected_transition_summary_empty",
+  help: "Whether the latest rejected-transition window was empty",
+  registers: [registry]
+});
+
+export interface RejectedTransitionMetricsSummary {
+  total: number;
+  byCategory: Record<string, number>;
+  byCode: Record<string, number>;
+}
+
+export function publishRejectedTransitionMetrics(
+  summary: RejectedTransitionMetricsSummary
+): void {
+  rejectedTransitionsRecent.reset();
+  rejectedTransitionSummaryReadFailed.set(0);
+  rejectedTransitionSummaryEmpty.set(summary.total === 0 ? 1 : 0);
+  rejectedTransitionsRecentTotal.set(summary.total);
+  const categories = Object.keys(summary.byCategory);
+  const codes = Object.keys(summary.byCode);
+
+  // Category and code are independent bounded dimensions. Known categories
+  // and unknown codes are emitted without order IDs or raw event fields.
+  for (const category of categories) {
+    rejectedTransitionsRecent.set(
+      { category, code: "all" },
+      summary.byCategory[category] ?? 0
+    );
+  }
+  for (const code of codes) {
+    rejectedTransitionsRecent.set(
+      { category: "all", code },
+      summary.byCode[code] ?? 0
+    );
+  }
+  if (summary.total === 0) {
+    rejectedTransitionsRecent.set({ category: "none", code: "none" }, 0);
+  }
+}
+
+export function markRejectedTransitionMetricsReadFailed(): void {
+  rejectedTransitionsRecent.reset();
+  rejectedTransitionsRecentTotal.set(0);
+  rejectedTransitionSummaryEmpty.set(0);
+  rejectedTransitionSummaryReadFailed.set(1);
+  rejectedTransitionsRecent.set({ category: "unknown", code: "unknown" }, 0);
+}
+
 /** Last block number seen by each listener */
 export const listenerLastBlock = new Gauge({
   name: "coordinator_listener_last_block",

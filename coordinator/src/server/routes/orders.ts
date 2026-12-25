@@ -193,6 +193,31 @@ export function ordersRoutes(orders: OrderService, options: OrdersRouteOptions =
     }
   });
 
+  router.get("/orders/consistency", async (req, res, next) => {
+    try {
+      const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
+        res.status(400).json({ error: "invalid_limit" });
+        return;
+      }
+      let before: { createdAt: number; publicId: string } | undefined;
+      if (req.query.cursorCreatedAt !== undefined || req.query.cursorPublicId !== undefined) {
+        const createdAt = Number(req.query.cursorCreatedAt);
+        const publicId = typeof req.query.cursorPublicId === "string"
+          ? req.query.cursorPublicId
+          : "";
+        if (!Number.isInteger(createdAt) || !publicId) {
+          res.status(400).json({ error: "invalid_cursor" });
+          return;
+        }
+        before = { createdAt, publicId };
+      }
+      res.json(await orders.checkOrderHistoryConsistency(limit, before));
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get("/orders/:id/transitions", async (req, res, next) => {
     const id = req.params.id;
     if (req.query.network !== undefined && req.query.network !== network) {

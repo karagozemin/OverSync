@@ -183,7 +183,6 @@ import ClientSubscriptionManager from './client-subscriptions.js';
 
 
 // Phase 5: Recovery System imports
-import RecoveryService from './recovery-service.js';
 
 // Stellar SDK will be imported dynamically when needed
 
@@ -563,6 +562,23 @@ export const relaySubmissionTracker = new RelaySubmissionTracker({
   },
   logger: console,
 });
+
+/**
+ * Build a submitter for the recovery service.
+ *
+ * The recovery service's on-chain execution is still a dry run
+ * (`recovery-service.ts` logs and resolves), so there is no transaction to
+ * stage and no hash to record — writing a synthetic hash would occupy the
+ * order's single-flight slot with a value no node will ever know about and
+ * would block the real refund for that order.
+ *
+ * It still goes through the tracker's order lock as a gate: if a claim or a
+ * refund is already live or settled for the order, recovery yields with
+ * `RelayOrderBusyError` instead of racing it. When recovery gains real
+ * execution, this must become a staged submission
+ * (`stageStellarTransaction` / `stageEthereumTransaction`) so the hash is
+ * recorded before the broadcast.
+ */
 
 /**
  * The refund watchdog handle, kept at module scope so `gracefulShutdown` can
@@ -3346,21 +3362,6 @@ console.log('✅ Phase 4: Event System initialized');
 
 
 
-// ===== PHASE 5: RECOVERY SYSTEM INITIALIZATION =====
-
-// Initialize the tracker-aware recovery service. It is intentionally not
-// started here; the existing relay paths continue to own their execution.
-void new RecoveryService(
-  relaySubmissionTracker,
-  { getTxStatus: async () => ({ kind: 'unknown' }) },
-  {
-    expectedChains: ['ethereum', 'stellar'],
-    pollingIntervalMs: 0,
-    logger: console,
-  }
-);
-
-console.log('✅ Phase 5: Recovery System initialized');
 
 // ===== PHASE 4: EVENT SYSTEM ENDPOINTS =====
 
@@ -3444,21 +3445,35 @@ app.post('/api/trigger-test-events', async (req, res) => {
 // Event history endpoint
 app.get('/api/events', async (req, res) => {
   try {
-    const { limit, offset, eventType, orderId } = req.query;
+    const { limit, offset, eventType, orderId, cursor, cursorMode } = req.query;
     
     const result = eventHistoryManager.queryEvents({
       limit: limit ? parseInt(limit as string) : 50,
       offset: offset ? parseInt(offset as string) : 0,
       eventTypes: eventType ? [eventType as any] : undefined,
-      orderHashes: orderId ? [orderId as string] : undefined
+      orderHashes: orderId ? [orderId as string] : undefined,
+      cursor: typeof cursor === 'string' ? cursor : undefined,
+      cursorMode: cursorMode === 'true' || typeof cursor === 'string'
     });
+
+    if (result.cursorOutcome && !result.cursorOutcome.ok) {
+      const cursorOutcome = result.cursorOutcome;
+      res.status(400).json({
+        success: false,
+        error: 'invalid_cursor',
+        reason: 'reason' in cursorOutcome ? cursorOutcome.reason : 'invalid_cursor',
+        message: 'message' in cursorOutcome ? cursorOutcome.message : 'Invalid cursor'
+      });
+      return;
+    }
     
     const events = result.events;
 
     res.json({
       success: true,
       events,
-      total: events.length
+      total: result.pagination.total,
+      pagination: result.pagination
     });
   } catch (error) {
     res.status(500).json({

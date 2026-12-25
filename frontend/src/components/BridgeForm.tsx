@@ -1,8 +1,4 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { usePriceRate } from '../hooks/usePriceRate';
-import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
-import PriceRatePanel from './PriceRatePanel';
-import { classifyQuoteFreshness } from '../lib/quoteFreshness';
 import { 
   Horizon, 
   Asset, 
@@ -14,40 +10,44 @@ import { isTestnet, getCurrentNetwork } from '../config/networks';
 import type { NetworkModeState } from '../lib/useNetworkMode';
 import { parseHtlcReceipt } from '../lib/parseHtlcReceipt';
 import { sanitizeAmountInput, parseAmountToBaseUnits } from '../lib/sanitizeAmountInput';
+import { createPriceFetcher, estimateAmount } from '../lib/priceEstimate';
+import { classifyQuoteFreshness } from '../lib/quoteFreshness';
+import { usePriceRate } from '../hooks/usePriceRate';
+import type { TransferDraft } from '../lib/transferReview';
 import { AlertTriangle, ArrowDownUp, CheckCircle2, RefreshCw, Settings2 } from 'lucide-react';
 import { useBackendStatus } from '../lib/useBackendStatus';
 import { wakeBackend } from '../lib/wakeBackend';
-import NetworkMismatchBanner from './NetworkMismatchBanner';
-import OrderRecoveryBanner from './OrderRecoveryBanner';
 import {
-  getActiveOrderId,
-  getActiveOrder,
-  setActiveOrder,
-  clearActiveOrder,
-  isResponseForCurrentOrder,
-  type RecoveredOrder,
-} from '../lib/orderRecovery';
-import { isOrderStale, checkOrderFreshness } from '../lib/orderFreshness';
-import RefundDialog from '../features/refund/RefundDialog';
-import type { Address } from 'viem';
-import TransferReviewPanel from './TransferReviewPanel';
-import {
-  acceptQuote,
-  cancelReview,
-  confirmReview,
   initialReviewState,
-  receiveQuote,
+  syncDraft,
   startReview,
+  receiveQuote,
+  acceptQuote,
+  confirmReview,
+  cancelReview,
   submissionFailed,
   submissionSucceeded,
   submissionUnconfirmed,
   dismissUnconfirmed,
   isWalletRejection,
   type PendingTransaction,
-  syncDraft,
-  type TransferDraft,
 } from '../lib/transferReview';
-
+import PriceRatePanel from './PriceRatePanel';
+import TransferReviewPanel from './TransferReviewPanel';
+import OrderRecoveryBanner from './OrderRecoveryBanner';
+import type { Address } from 'viem';
+import NetworkMismatchBanner from './NetworkMismatchBanner';
+import { checkOrderFreshness } from '../lib/orderFreshness';
+import RefundDialog from '../features/refund/RefundDialog';
+import {
+  clearActiveOrder,
+  getActiveOrder,
+  getActiveOrderId,
+  isOrderStale,
+  isResponseForCurrentOrder,
+  setActiveOrder,
+  type RecoveredOrder,
+} from '../lib/orderRecovery';
 
 // Web3 imports for contract interaction
 declare global {
@@ -65,7 +65,7 @@ export interface BridgeFormProps {
   signStellarTransaction: (xdr: string, networkPassphrase?: string) => Promise<string>;
   /** Network/wallet mismatch detector from App. If omitted, guardrails are skipped. */
   networkState?: NetworkModeState;
-  initialOrderId?: string | null;
+  initialOrderId?: string;
   onClaim?: (order: RecoveredOrder) => Promise<void>;
   onRefund?: (order: RecoveredOrder) => Promise<void>;
 }
@@ -205,9 +205,25 @@ const API_BASE_URL = import.meta.env.PROD
 const priceFetcher = createPriceFetcher(API_BASE_URL);
 const ENABLE_MOCK_DATA = import.meta.env.VITE_ENABLE_MOCK_DATA === 'true';
 
-export default function BridgeForm({ ethAddress, stellarAddress, signStellarTransaction, networkState, initialOrderId, onClaim, onRefund }: BridgeFormProps) {
+export default function BridgeForm({
+  ethAddress,
+  stellarAddress,
+  signStellarTransaction,
+  networkState: networkStateProp,
+  initialOrderId,
+  onClaim,
+  onRefund,
+}: BridgeFormProps) {
+  const networkState = networkStateProp ?? ({
+    mode: 'testnet',
+    hasAnyMismatch: false,
+  } as unknown as NetworkModeState);
   const [direction, setDirection] = useState<'eth_to_xlm' | 'xlm_to_eth'>('eth_to_xlm');
-  const { status: backendStatus, isReady: backendReady, isLoading: backendLoading, refresh: refreshBackendStatus } = useBackendStatus();
+  const backend = useBackendStatus();
+  const backendStatus = backend.status;
+  const backendReady = backend.status === 'reachable';
+  const backendLoading = backend.status === 'checking';
+  const refreshBackendStatus = backend.retry;
   const [isWakingBackend, setIsWakingBackend] = useState(false);
   const wakeInFlightRef = useRef(false);
   const [networkInfo, setNetworkInfo] = useState(() => {
@@ -712,14 +728,18 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
         'EXCHANGE_RATE': exchangeRate,
         'DIRECTION': direction
       });
-      
+
+      const amountBaseUnits = parseAmountToBaseUnits(
+        amount,
+        direction === 'eth_to_xlm' ? 18 : 7
+      );
       const orderRequest = {
         fromChain: direction === 'eth_to_xlm' ? 'ethereum' : 'stellar',
         toChain: direction === 'eth_to_xlm' ? 'stellar' : 'ethereum',
         fromToken: direction === 'eth_to_xlm' ? 'ETH' : 'XLM',
         toToken: direction === 'eth_to_xlm' ? 'XLM' : 'ETH',
         amount: amount,
-        amountBaseUnits: amountBaseUnits.toString(),
+        amountBaseUnits: amountBaseUnits?.toString() ?? '0',
         ethAddress: ethAddress,
         stellarAddress: stellarAddress,
         direction: direction,
@@ -1783,7 +1803,7 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
               }}
               pendingTxUrl={
                 review.pendingTx
-                  ? `${networkInfo[review.pendingTx.chain].explorerUrl}/tx/${review.pendingTx.hash}`
+                  ? `${(networkInfo as any)[review.pendingTx.chain]?.explorerUrl}/tx/${review.pendingTx.hash}`
                   : undefined
               }
             />
@@ -1820,8 +1840,8 @@ export default function BridgeForm({ ethAddress, stellarAddress, signStellarTran
 
       {showRefundDialog && canActOnOrder && order.src?.orderId && ethAddress && (
         <RefundDialog
-          userAddress={ethAddress as Address}
           coordinatorOrderId={order.id}
+          userAddress={ethAddress as Address}
           orderId={order.src.orderId}
           timelockUnixSeconds={order.src.timelock ?? 0}
           amountWei={order.src.amount ?? '0'}
