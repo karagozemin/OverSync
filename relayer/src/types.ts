@@ -182,3 +182,98 @@ export interface SuccessResponse {
   success: boolean;
   message?: string;
 } 
+// Preset usage report types (issue #576)
+export interface PresetUsageEntry {
+  presetId: string;
+  /** Unix seconds when the preset was selected. */
+  timestamp: number;
+  executionTimeMs: number;
+  success: boolean;
+}
+
+export interface PresetUsageWindow {
+  /** Inclusive start, Unix seconds. */
+  from: number;
+  /** Exclusive end, Unix seconds. */
+  to: number;
+}
+
+export type PresetUsageCoverageWarning =
+  | 'empty_history'
+  | 'history_truncated'
+  | 'window_start_uncovered'
+  | 'window_end_uncovered';
+
+export interface PresetUsageSummaryRow {
+  presetId: string;
+  name: string | null;
+  count: number;
+  /** Fraction of in-window entries (0..1). */
+  share: number;
+  successful: number;
+  failed: number;
+  successRate: number;
+  averageExecutionTimeMs: number;
+  totalExecutionTimeMs: number;
+}
+
+export interface PresetUsageUnknownPreset {
+  presetId: string;
+  count: number;
+}
+
+export interface PresetUsageReport {
+  window: PresetUsageWindow & { durationSeconds: number };
+  totalEntries: number;
+  knownEntries: number;
+  unknownEntries: number;
+  presets: PresetUsageSummaryRow[];
+  unknownPresets: PresetUsageUnknownPreset[];
+  history: {
+    capacity: number;
+    size: number;
+    truncated: boolean;
+    oldestTimestamp: number | null;
+    newestTimestamp: number | null;
+  };
+  warnings: PresetUsageCoverageWarning[];
+}
+
+// Adaptive poll health snapshot types (issue #570)
+export type WakeReason = 'initial' | 'timer' | 'wake';
+
+export interface WakeReasonStats {
+  runs: number;
+  ticks: number;
+  skipped: number;
+  errors: number;
+  totalDurationMs: number;
+  maxDurationMs: number;
+  minDurationMs: number | null;
+}
+
+export interface AdaptivePollSnapshot {
+  label: string;
+  stopped: boolean;
+  running: boolean;
+  pendingWake: boolean;
+  activeIntervalMs: number;
+  idleIntervalMs: number;
+  wakeRequests: number;
+  coalescedWakes: number;
+  timerCancellations: number;
+  lastWakeReason: WakeReason | null;
+  lastTickAtMs: number | null;
+  lastTickDurationMs: number | null;
+  totalTickDurationMs: number;
+  byWakeReason: Record<WakeReason, WakeReasonStats>;
+}
+
+// Site presence snapshot types (issue #570)
+export interface SitePresenceSnapshot {
+  hasRecentVisitor: boolean;
+  lastVisitorAtMs: number;
+  ttlMs: number;
+  /** True while a visitor ping is within the TTL. */
+  visitorPresent: boolean;
+}

@@ -55,10 +55,10 @@ function forwardedAddress(entry: string): string | undefined {
 
 export function resolveClientIp(
   req: { headers: IncomingHttpHeaders; socket: { remoteAddress?: string } },
-  policy?: TrustedProxyPolicy,
+  policy?: TrustedProxyPolicy
 ): string {
   const peer = normalizeIp(req.socket.remoteAddress ?? "");
-  if (!peer || !policy?.peers.has(peer)) return peer ?? "unknown";
+  if (!peer || !policy || !policy.peers.has(peer)) return peer ?? "unknown";
 
   const value = req.headers[policy.header];
   if (typeof value !== "string") return peer;

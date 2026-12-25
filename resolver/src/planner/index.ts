@@ -1,9 +1,12 @@
 import type { Chain, Direction } from "@oversync/sdk/types";
+import { scValToNative, xdr } from "@stellar/stellar-sdk";
 import type { ResolverConfig } from "../config.js";
 import type {
   ObservedSourceOrder,
   DestinationOrderParams,
   FillPlan,
+  PlanComparison,
+  PlanComparisonIssue,
   PlanResult
 } from "./types.js";
 import { validateResolverConfig, validateDestinationParams } from "./validate.js";
@@ -19,6 +22,11 @@ export interface PlanOptions {
   feeBasisPoints?: bigint;
   /** Dry-run mode: never requires private keys. */
   dryRun: boolean;
+  /**
+   * Reference time in unix seconds. Defaults to the wall clock. Offline
+   * evaluation passes a fixed value so the outcome is deterministic.
+   */
+  nowSeconds?: bigint;
 }
 
 const DEFAULT_TIMELOCK_BUFFER = 600n; // 10 minutes
@@ -93,7 +101,7 @@ export function buildPlan(
   const timelockBuffer = opts.timelockBufferSeconds ?? DEFAULT_TIMELOCK_BUFFER;
   const feeBp = opts.feeBasisPoints ?? DEFAULT_FEE_BASIS_POINTS;
 
-  const nowSeconds = BigInt(Math.floor(Date.now() / 1000));
+  const nowSeconds = opts.nowSeconds ?? BigInt(Math.floor(Date.now() / 1000));
   const timelockSeconds = computeTimelockSeconds(
     order.timelock,
     nowSeconds,
@@ -150,6 +158,84 @@ export function buildPlan(
   return { ok: true, plan };
 }
 
+function isFillPlan(value: unknown): value is FillPlan {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "source" in value &&
+    "destination" in value &&
+    "direction" in value
+  );
+}
+
+/**
+ * Compare two validated fill plans that refer to the same source order and
+ * direction.
+ *
+ * This is a pure, local comparison: no RPC, no keys, no network. It reports
+ * exact differences in destination amount, safety deposit, asset, and
+ * relative deadline (destination timelock), while excluding private
+ * payloads (preimages, private keys, resolver secrets). Amounts are
+ * compared as bigints so a one-unit change beyond safe-integer precision
+ * is still detected exactly.
+ *
+ * Invalid input (a malformed plan, or plans that target a different source
+ * order or direction) is distinguished from a valid comparison that simply
+ * finds changes.
+ */
+export function comparePlans(a: unknown, b: unknown): PlanComparison {
+  if (!isFillPlan(a) || !isFillPlan(b)) {
+    return {
+      ok: false,
+      code: "MALFORMED_INPUT",
+      error: "Both inputs must be validated fill plans"
+    };
+  }
+
+  if (a.source.orderId !== b.source.orderId || a.direction !== b.direction) {
+    return {
+      ok: false,
+      code: "PLANS_REFER_TO_DIFFERENT_ORDERS",
+      error: `Plans refer to different source orders or directions: ${a.source.orderId}/${a.direction} vs ${b.source.orderId}/${b.direction}`
+    };
+  }
+
+  const differences: PlanComparisonIssue[] = [];
+
+  const diff = (field: string, planA: bigint | string, planB: bigint | string): void => {
+    if (planA !== planB) {
+      differences.push({ field, planA: String(planA), planB: String(planB) });
+    }
+  };
+
+  diff("destination.amount", a.destination.amount, b.destination.amount);
+  diff("destination.safetyDeposit", a.destination.safetyDeposit, b.destination.safetyDeposit);
+  diff("destination.asset", a.destination.token, b.destination.token);
+  diff("destination.relativeDeadline", a.destination.timelockSeconds, b.destination.timelockSeconds);
+
+  if (differences.length === 0) {
+    return { ok: true, identical: true, differences: [] };
+  }
+
+  return { ok: true, identical: false, differences };
+}
+
+/**
+ * Render a plan comparison as stable, human-readable text.
+ */
+export function renderPlanComparison(result: PlanComparison): string {
+  if (result.ok === false) {
+    return `plan comparison failed (${result.code}): ${result.error}`;
+  }
+  if (result.identical) {
+    return "fill plans are identical";
+  }
+  const lines = result.differences.map(
+    (d: PlanComparisonIssue) => `${d.field}: planA=${d.planA} planB=${d.planB}`
+  );
+  return `fill plans differ:\n${lines.join("\n")}`;
+}
+
 /**
  * Convenience factory: build an ObservedSourceOrder from an
  * Ethereum OrderCreated event (from the listener).
@@ -182,9 +268,9 @@ export function observedFromEthereumEvent(e: {
  * Convenience factory: build an ObservedSourceOrder from a
  * Soroban contract event (parsed from the raw topics/value).
  *
- * For the dry-run phase the resolver only needs the hashlock (shared
- * across chains), amount, and timelock. The raw Soroban event format
- * depends on the contract's event schema.
+ * Decode the raw XDR topics/value used by the Soroban listener. This
+ * adapter supports the current `created` schema and the earlier
+ * `OrderCreated` schema without connecting to RPC.
  */
 export function observedFromSorobanEvent(e: {
   topics: string[];
@@ -192,46 +278,121 @@ export function observedFromSorobanEvent(e: {
   ledger: number;
   contractId: string;
 }): ObservedSourceOrder | null {
-  // The Soroban oversync-htlc contract emits OrderCreated with topics:
-  //   topic[0] = event name symbol
-  //   topic[1] = orderId (u64)
-  //   topic[2] = sender (Address)
-  //   topic[3] = beneficiary (Address)
-  //
-  // value = scvec of (asset, amount, safetyDeposit, hashlock, timelock, ...)
-  //
-  // For the dry-run scope we parse the minimum required fields.
-  // A production fill would use the SDK's SorobanHTLCClient to decode
-  // the event properly.
-
   if (e.topics.length < 4) return null;
 
-  // Attempt to identify the OrderCreated event. The first topic is a
-  // symbol (XDR Symbol) encoded as base64; for OrderCreated it should
-  // contain "OrderCreated" or a 4-byte selector.
-  const eventNameTopic = e.topics[0];
-  if (!eventNameTopic.includes("OrderCreated")) {
+  try {
+    const decodedTopics = e.topics.map((topic) =>
+      scValToNative(xdr.ScVal.fromXDR(topic, "base64"))
+    );
+    const decodedValue = scValToNative(
+      xdr.ScVal.fromXDR(e.value, "base64")
+    );
+    const eventName = decodedTopics[0];
+    if (eventName !== "created" && eventName !== "OrderCreated") {
+      return null;
+    }
+
+    const value = Array.isArray(decodedValue) ? decodedValue : null;
+    if (!value) return null;
+
+    let orderId: unknown;
+    let sender: unknown;
+    let beneficiary: unknown;
+    let token: unknown;
+    let amount: unknown;
+    let safetyDeposit: unknown;
+    let hashlock: unknown;
+    let timelock: unknown;
+
+    if (value.length >= 5 && typeof decodedTopics[1] === "string") {
+      // Current contract schema:
+      // topics = [created, sender, beneficiary, hashlock]
+      // value = [orderId, asset, amount, safetyDeposit, timelock]
+      orderId = value[0];
+      sender = decodedTopics[1];
+      beneficiary = decodedTopics[2];
+      hashlock = decodedTopics[3];
+      token = value[1];
+      amount = value[2];
+      safetyDeposit = value[3];
+      timelock = value[4];
+    } else if (value.length >= 5) {
+      // Compatibility with the earlier schema:
+      // topics = [OrderCreated, orderId, sender, beneficiary]
+      // value = [asset, amount, safetyDeposit, hashlock, timelock]
+      orderId = decodedTopics[1];
+      sender = decodedTopics[2];
+      beneficiary = decodedTopics[3];
+      token = value[0];
+      amount = value[1];
+      safetyDeposit = value[2];
+      hashlock = value[3];
+      timelock = value[4];
+    } else {
+      return null;
+    }
+
+    const normalizedHashlock = normalizeSorobanHashlock(hashlock);
+    if (
+      !normalizedHashlock ||
+      typeof sender !== "string" ||
+      typeof beneficiary !== "string" ||
+      typeof token !== "string"
+    ) {
+      return null;
+    }
+
+    const orderIdBigint = toBigInt(orderId);
+    const amountBigint = toBigInt(amount);
+    const safetyDepositBigint = toBigInt(safetyDeposit);
+    const timelockBigint = toBigInt(timelock);
+    if (
+      orderIdBigint === null ||
+      amountBigint === null ||
+      safetyDepositBigint === null ||
+      timelockBigint === null
+    ) {
+      return null;
+    }
+
+    return {
+      sourceChain: "stellar",
+      orderId: orderIdBigint.toString(),
+      sender,
+      beneficiary,
+      token,
+      amount: amountBigint,
+      safetyDeposit: safetyDepositBigint,
+      hashlock: normalizedHashlock,
+      timelock: timelockBigint
+    };
+  } catch {
     return null;
   }
+}
 
-  // For dry-run parsing we use placeholder values since the XDR
-  // decoding of Soroban events is non-trivial without the contract
-  // spec. The hashlock is carried in the event value or topics
-  // depending on the contract's event definition.
-  //
-  // In a full implementation this would use scValToNative on the
-  // topics and value to extract the real fields.
-  return {
-    sourceChain: "stellar",
-    orderId: "0",
-    sender: "soroban:unknown",
-    beneficiary: "soroban:unknown",
-    token: e.contractId,
-    amount: 0n,
-    safetyDeposit: 0n,
-    hashlock: "0x0000000000000000000000000000000000000000000000000000000000000000",
-    timelock: 0n
-  };
+function toBigInt(value: unknown): bigint | null {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "number" && Number.isSafeInteger(value)) {
+    return BigInt(value);
+  }
+  if (typeof value === "string" && /^\d+$/.test(value)) {
+    return BigInt(value);
+  }
+  return null;
+}
+
+function normalizeSorobanHashlock(value: unknown): `0x${string}` | null {
+  let bytes: Uint8Array | null = null;
+  if (value instanceof Uint8Array) {
+    bytes = value;
+  } else if (typeof value === "string" && /^0x[0-9a-fA-F]{64}$/.test(value)) {
+    return value as `0x${string}`;
+  } else if (typeof value === "string" && /^[0-9a-fA-F]{64}$/.test(value)) {
+    return `0x${value}` as `0x${string}`;
+  }
+  if (!bytes || bytes.length !== 32) return null;
+  return `0x${Buffer.from(bytes).toString("hex")}` as `0x${string}`;
 }
 
 export { validateResolverConfig, validateDestinationParams } from "./validate.js";
@@ -270,6 +431,7 @@ export type {
   ResolverOrder,
   ResolverPlan
 } from "./validate.js";
+export type { PlanComparison, PlanComparisonIssue } from "./types.js";
 
 export interface BuildOrderPlanOptions {
   /** Defaults to `"fill"` (lock the destination leg). */

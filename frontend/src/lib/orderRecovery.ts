@@ -17,23 +17,50 @@ export const STATUS_TO_STEP: Record<OrderStatus, number> = {
 };
 
 /**
- * Determines if a status transition should advance the timeline
- * @param currentStep - Current timeline step
- * @param newStatus - New coordinator status
- * @returns true if the timeline should advance
+ * Validates that a response for `responseOrderId` should replace current order,
+ * ignoring any late response for an older or different order id.
  */
-export function shouldAdvanceTimeline(currentStep: number, newStatus: OrderStatus): boolean {
-  const newStep = STATUS_TO_STEP[newStatus];
-  return newStep !== undefined && newStep > currentStep;
+export function isResponseForCurrentOrder(
+  currentOrderId: string | null,
+  responseOrderId: string
+): boolean {
+  if (!currentOrderId) return false;
+  return currentOrderId.trim().toLowerCase() === responseOrderId.trim().toLowerCase();
 }
 
 /**
- * Gets the current step from a coordinator status
- * @param status - Coordinator status
- * @returns Timeline step or undefined for unknown statuses
+ * Manages request sequencing and tracks current order id to reject
+ * out-of-order or late arriving responses.
  */
-export function getStepFromStatus(status: OrderStatus): number | undefined {
-  return STATUS_TO_STEP[status];
+export class OrderRecoveryTracker {
+  private currentId: string | null = null;
+  private sequence: number = 0;
+
+  startRequest(orderId: string): number {
+    this.currentId = orderId;
+    this.sequence += 1;
+    return this.sequence;
+  }
+
+  isCurrent(orderId: string, seq?: number): boolean {
+    if (!this.currentId) return false;
+    if (this.currentId.toLowerCase() !== orderId.toLowerCase()) {
+      return false;
+    }
+    if (seq !== undefined && seq !== this.sequence) {
+      return false;
+    }
+    return true;
+  }
+
+  getCurrentId(): string | null {
+    return this.currentId;
+  }
+
+  reset(): void {
+    this.currentId = null;
+    this.sequence += 1;
+  }
 }
 
 export interface Transaction {

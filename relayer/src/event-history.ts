@@ -15,6 +15,10 @@ export interface EventHistoryConfig {
   compressionEnabled: boolean;
   indexingEnabled: boolean;
   storageDirectory: string;
+  /** When false, never touch disk (used by bounded replay mode). */
+  persistenceEnabled: boolean;
+  /** When true, suppress informational console logs. */
+  silent: boolean;
 }
 
 // Event index for fast searching
@@ -103,6 +107,15 @@ export interface EventBatch {
   timestamp: number;
   compressed: boolean;
   checksum: string;
+}
+
+/** Thrown when persistence is attempted while it is disabled (replay mode). */
+export class ReplayPersistenceBlockedError extends Error {
+  readonly code = "persistence_blocked_in_replay";
+  constructor(operation: string) {
+    super(`Persistence operation "${operation}" is blocked while replay mode is active`);
+    this.name = "ReplayPersistenceBlockedError";
+  }
 }
 
 // Event replay configuration
@@ -214,6 +227,8 @@ export class EventHistoryManager {
       compressionEnabled: true,
       indexingEnabled: true,
       storageDirectory: './event-history',
+      persistenceEnabled: true,
+      silent: false,
       ...config
     };
 
@@ -226,8 +241,10 @@ export class EventHistoryManager {
     };
 
     this.statistics = this.initializeStatistics();
-    this.ensureStorageDirectory();
-    this.loadPersistedEvents();
+    if (this.config.persistenceEnabled) {
+      this.ensureStorageDirectory();
+      this.loadPersistedEvents();
+    }
   }
 
   /**
@@ -247,10 +264,17 @@ export class EventHistoryManager {
 
     // Check memory limit
     if (this.memoryEvents.length > this.config.maxMemoryEvents) {
-      this.persistOldestEvents();
+      if (this.config.persistenceEnabled) {
+        this.persistOldestEvents();
+      } else {
+        // In-memory mode evicts the oldest event instead of writing to disk.
+        this.memoryEvents.shift();
+      }
     }
 
-    console.log(`📚 Event added to history: ${event.eventType} for ${event.metadata.orderHash}`);
+    if (!this.config.silent) {
+      console.log(`📚 Event added to history: ${event.eventType} for ${event.metadata.orderHash}`);
+    }
   }
 
   /**
@@ -328,6 +352,124 @@ export class EventHistoryManager {
   }
 
   /**
+   * Compare every in-memory index against the retained event set using
+   * stable event IDs. Read-only: persisted and retained events are untouched.
+   * With indexing disabled there is nothing to reconcile and the report is
+   * trivially consistent; direct queries keep working.
+   */
+  checkIndexConsistency(options: { maxReportedIds?: number } = {}): EventIndexConsistencyReport {
+    const maxReportedIds = options.maxReportedIds ?? 100;
+    if (!Number.isInteger(maxReportedIds) || maxReportedIds < 1 || maxReportedIds > 1000) {
+      throw new RangeError('maxReportedIds must be an integer between 1 and 1000');
+    }
+    const empty = { count: 0, eventIds: [] as string[], truncated: false };
+    if (!this.config.indexingEnabled) {
+      return {
+        indexingEnabled: false,
+        consistent: true,
+        retainedEvents: this.memoryEvents.length,
+        indexedEntries: 0,
+        missing: { ...empty },
+        stale: { ...empty },
+        duplicated: { ...empty }
+      };
+    }
+
+    const expected = new Map<string, number>();
+    const bump = (map: Map<string, number>, dimension: string, key: string, eventId: string) => {
+      const entryKey = `${dimension}\0${key}\0${eventId}`;
+      map.set(entryKey, (map.get(entryKey) ?? 0) + 1);
+    };
+    for (const event of this.memoryEvents) {
+      for (const [dimension, key] of this.indexKeysFor(event)) {
+        bump(expected, dimension, key, event.eventId);
+      }
+    }
+    const actual = new Map<string, number>();
+    let indexedEntries = 0;
+    const dimensions: Array<[string, Map<unknown, EventMessage[]>]> = [
+      ['byOrderHash', this.eventIndex.byOrderHash],
+      ['byResolver', this.eventIndex.byResolver],
+      ['byChainId', this.eventIndex.byChainId],
+      ['byEventType', this.eventIndex.byEventType],
+      ['byTimeRange', this.eventIndex.byTimeRange]
+    ];
+    for (const [dimension, index] of dimensions) {
+      for (const [key, events] of index) {
+        for (const event of events) {
+          indexedEntries++;
+          bump(actual, dimension, String(key), event.eventId);
+        }
+      }
+    }
+
+    const tally = () => ({ count: 0, ids: new Set<string>() });
+    const missing = tally();
+    const stale = tally();
+    const duplicated = tally();
+    for (const entryKey of new Set([...expected.keys(), ...actual.keys()])) {
+      const want = expected.get(entryKey) ?? 0;
+      const have = actual.get(entryKey) ?? 0;
+      if (want === have) continue;
+      const eventId = entryKey.split('\0')[2];
+      if (have < want) {
+        missing.count += want - have;
+        missing.ids.add(eventId);
+      } else if (want === 0) {
+        stale.count += have;
+        stale.ids.add(eventId);
+      } else {
+        duplicated.count += have - want;
+        duplicated.ids.add(eventId);
+      }
+    }
+    const bound = (t: { count: number; ids: Set<string> }) => {
+      const sorted = [...t.ids].sort();
+      return {
+        count: t.count,
+        eventIds: sorted.slice(0, maxReportedIds),
+        truncated: sorted.length > maxReportedIds
+      };
+    };
+    return {
+      indexingEnabled: true,
+      consistent: missing.count === 0 && stale.count === 0 && duplicated.count === 0,
+      retainedEvents: this.memoryEvents.length,
+      indexedEntries,
+      missing: bound(missing),
+      stale: bound(stale),
+      duplicated: bound(duplicated)
+    };
+  }
+
+  /**
+   * Explicitly rebuild the in-memory indexes from the retained event set.
+   * Persisted events on disk and the retained set itself are unchanged.
+   * Once consistent, repeated repair is a no-op (`repaired: false`), as is
+   * repair with indexing disabled.
+   */
+  rebuildEventIndexes(options: { maxReportedIds?: number } = {}): EventIndexRepairResult {
+    const before = this.checkIndexConsistency(options);
+    if (!before.indexingEnabled || before.consistent) {
+      return { repaired: false, before, after: before };
+    }
+    this.rebuildIndex();
+    return { repaired: true, before, after: this.checkIndexConsistency(options) };
+  }
+
+  /** Index dimension/key pairs an event belongs under; mirrors updateIndex. */
+  private indexKeysFor(event: EventMessage): Array<[string, string]> {
+    const keys: Array<[string, string]> = [
+      ['byEventType', event.eventType],
+      ['byTimeRange', new Date(event.timestamp).toISOString().slice(0, 10)]
+    ];
+    if (event.metadata.orderHash) keys.push(['byOrderHash', event.metadata.orderHash]);
+    if (event.metadata.resolver) keys.push(['byResolver', event.metadata.resolver]);
+    if (event.metadata.chainId) keys.push(['byChainId', String(event.metadata.chainId)]);
+    return keys;
+  }
+
+  /**
    * Start event replay
    */
   startReplay(config: EventReplayConfig): string {
@@ -395,6 +537,7 @@ export class EventHistoryManager {
    * Export events to file
    */
   exportEvents(query: EventQuery, format: 'json' | 'csv' = 'json'): string {
+    this.assertPersistenceAllowed("exportEvents");
     const events = this.queryEvents(query).events;
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     const filename = `events-export-${timestamp}.${format}`;
@@ -430,6 +573,7 @@ export class EventHistoryManager {
    * Archive old events
    */
   archiveOldEvents(): void {
+    this.assertPersistenceAllowed("archiveOldEvents");
     const cutoffDate = Date.now() - (this.config.archiveAfterDays * 24 * 60 * 60 * 1000);
     
     // Find events to archive
@@ -616,26 +760,14 @@ export class EventHistoryManager {
 
     // Use most selective index first
     if (query.orderHashes && query.orderHashes.length > 0) {
-      const orderEvents = query.orderHashes.flatMap(hash => 
-        this.eventIndex.byOrderHash.get(hash) || []
-      );
-      events = events.length === 0 ? orderEvents : events.filter(e => orderEvents.includes(e));
+      intersect(query.orderHashes.flatMap((hash) => this.eventIndex.byOrderHash.get(hash) || []));
     }
-
     if (query.eventTypes && query.eventTypes.length > 0) {
-      const typeEvents = query.eventTypes.flatMap(type => 
-        this.eventIndex.byEventType.get(type) || []
-      );
-      events = events.length === 0 ? typeEvents : events.filter(e => typeEvents.includes(e));
+      intersect(query.eventTypes.flatMap((type) => this.eventIndex.byEventType.get(type) || []));
     }
-
     if (query.resolvers && query.resolvers.length > 0) {
-      const resolverEvents = query.resolvers.flatMap(resolver => 
-        this.eventIndex.byResolver.get(resolver) || []
-      );
-      events = events.length === 0 ? resolverEvents : events.filter(e => resolverEvents.includes(e));
+      intersect(query.resolvers.flatMap((resolver) => this.eventIndex.byResolver.get(resolver) || []));
     }
-
     if (query.chainIds && query.chainIds.length > 0) {
       const chainEvents = query.chainIds.flatMap(chainId => 
         this.eventIndex.byChainId.get(chainId) || []
@@ -696,7 +828,7 @@ export class EventHistoryManager {
   }
 
   private sortEvents(events: EventMessage[], sortBy: string, sortOrder: 'asc' | 'desc'): EventMessage[] {
-    return events.sort((a, b) => {
+    return [...events].sort((a, b) => {
       let aValue: any;
       let bValue: any;
 
@@ -826,7 +958,14 @@ export class EventHistoryManager {
     };
   }
 
+  private assertPersistenceAllowed(operation: string): void {
+    if (!this.config.persistenceEnabled) {
+      throw new ReplayPersistenceBlockedError(operation);
+    }
+  }
+
   private persistOldestEvents(): void {
+    this.assertPersistenceAllowed("persistOldestEvents");
     const eventsToPersist = this.memoryEvents.splice(0, Math.floor(this.config.maxMemoryEvents / 2));
     
     // Save to disk (simplified implementation)
@@ -834,6 +973,11 @@ export class EventHistoryManager {
     const filepath = join(this.config.storageDirectory, filename);
     
     writeFileSync(filepath, JSON.stringify(eventsToPersist, null, 2));
+    // Rotation shrinks the retained set; indexes must shrink with it or
+    // filtered queries keep surfacing archived-away events (issue #544).
+    if (this.config.indexingEnabled) {
+      this.rebuildIndex();
+    }
     console.log(`💾 Persisted ${eventsToPersist.length} events to ${filename}`);
   }
 

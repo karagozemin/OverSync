@@ -2,6 +2,26 @@ export type SimulatorDirection = "eth_to_xlm" | "xlm_to_eth";
 
 export type SimulatedState = "waiting" | "claimable" | "refundable";
 
+/** A refund window groups a pending order by how close its refund is. */
+export type RefundWindow = "upcoming" | "currently-eligible" | "unknown";
+
+export interface RefundWindowInput {
+  direction: SimulatorDirection;
+  /** Source-chain timelock in unix seconds. Optional: incomplete data → unknown. */
+  sourceTimelockUnixSeconds?: number;
+  /** Destination-chain timelock in unix seconds. Optional: incomplete data → unknown. */
+  destinationTimelockUnixSeconds?: number;
+  sourceLockObserved: boolean;
+  destinationLockObserved: boolean;
+  nowUnixSeconds?: number;
+}
+
+export interface RefundWindowResult {
+  window: RefundWindow;
+  /** The underlying timeline simulation for this order. */
+  timeline: RefundTimelineResult;
+}
+
 export interface RefundTimelineInput {
   direction: SimulatorDirection;
   sourceTimelockUnixSeconds: number;
@@ -92,4 +112,49 @@ export function simulateRefundTimeline(input: RefundTimelineInput): RefundTimeli
     refundableBy: refundDesc,
     isReadonly: true,
   };
+}
+
+/**
+ * Classify a pending order into a refund window based on the existing refund
+ * timeline rules for both directions.
+ *
+ * - **unknown**: incomplete timestamps (a timelock is missing) or the chain
+ *   locks have not both been observed yet — there is not enough information
+ *   to place the order in a window.
+ * - **currently-eligible**: both chain timelocks have expired and the order
+ *   is refundable right now.
+ * - **upcoming**: the locks are observed and the timelocks are still in the
+ *   future — the refund window has not opened yet.
+ *
+ * The classification is read-only and driven by an explicit clock so callers
+ * can advance time and watch groups update as deadlines pass.
+ */
+export function classifyRefundWindow(input: RefundWindowInput): RefundWindowResult {
+  const now = input.nowUnixSeconds ?? Math.floor(Date.now() / 1000);
+  const sourceTimelock = input.sourceTimelockUnixSeconds ?? 0;
+  const destinationTimelock = input.destinationTimelockUnixSeconds ?? 0;
+  const incomplete =
+    input.sourceTimelockUnixSeconds === undefined ||
+    input.destinationTimelockUnixSeconds === undefined ||
+    !input.sourceLockObserved ||
+    !input.destinationLockObserved;
+
+  const timeline = simulateRefundTimeline({
+    direction: input.direction,
+    sourceTimelockUnixSeconds: sourceTimelock,
+    destinationTimelockUnixSeconds: destinationTimelock,
+    sourceLockObserved: input.sourceLockObserved,
+    destinationLockObserved: input.destinationLockObserved,
+    nowUnixSeconds: now
+  });
+
+  // Incomplete timestamps or locks not yet observed → cannot place a window.
+  if (incomplete) {
+    return { window: "unknown", timeline };
+  }
+
+  if (timeline.state === "refundable") {
+    return { window: "currently-eligible", timeline };
+  }
+  return { window: "upcoming", timeline };
 }
