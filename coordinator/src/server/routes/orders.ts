@@ -12,12 +12,12 @@ import {
   OrderService,
   OrderValidationError
 } from "../../services/order-service.js";
+import { evaluateRefundEligibility } from "../../utils/timelock-validator.js";
 import {
   encodeHistoryCursor,
   validateHistoryCursor,
   type HistoryCursor
 } from "./cursor-utils.js";
-import { evaluateRefundEligibility } from "../../utils/timelock-validator.js";
 
 export interface OrdersRouteOptions {
   /**
@@ -86,14 +86,14 @@ function parseRangeBound(raw: Request["query"][string]): { value?: number; error
 }
 
 function orderValidationResponse(err: OrderValidationError): { status: number; body: Record<string, unknown> } {
-  if (err.code === "quote_expired" || err.code === "quote_not_found" || err.code === "quote_mismatch") {
-    return {
-      status: 400,
-      body: {
-        error: err.code,
-        message: err.message
-      }
-    };
+  if (err.code === "QUOTE_EXPIRED") {
+    return { status: 400, body: { error: "quote_expired", message: err.message } };
+  }
+  if (err.code === "QUOTE_NOT_FOUND") {
+    return { status: 400, body: { error: "quote_not_found", message: err.message } };
+  }
+  if (err.code === "QUOTE_MISMATCH") {
+    return { status: 400, body: { error: "quote_mismatch", message: err.message } };
   }
   // A refused lifecycle edge is a conflict with the stored order, not a bad
   // request: answer 409 with the stable failure code so clients can tell an

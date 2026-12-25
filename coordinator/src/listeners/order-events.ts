@@ -157,7 +157,11 @@ export class OrderEventApplier {
     if (preimage && order.preimage !== preimage) {
       await this.orders.recordSecret(order.publicId, preimage, event.txHash, this.writer);
     }
-    await this.orders.recordClaim(order.publicId, event.txHash, this.writer);
+    await this.orders.recordClaim({
+      publicId: order.publicId,
+      txHash: event.txHash,
+      writer: this.writer
+    });
     return { status: "applied", publicId: order.publicId };
   }
 
@@ -166,7 +170,11 @@ export class OrderEventApplier {
     if (!order) {
       return { status: "ignored", reason: "no local order for this on-chain id" };
     }
-    await this.orders.recordRefund(order.publicId, event.txHash, this.writer);
+    await this.orders.recordRefund({
+      publicId: order.publicId,
+      txHash: event.txHash,
+      writer: this.writer
+    });
     return { status: "applied", publicId: order.publicId };
   }
 

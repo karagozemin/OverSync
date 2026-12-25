@@ -8,6 +8,7 @@ export function useOrder(orderId: string): {
   const [error, setError] = useState<Error | null>(null);
 
   useEffect(() => {
+    if (!orderId) return;
     let cancelled = false;
     const base = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_BASE_URL || '');
     fetch(`${base}/api/orders/${encodeURIComponent(orderId)}`)

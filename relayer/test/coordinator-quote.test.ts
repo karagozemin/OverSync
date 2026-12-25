@@ -3,7 +3,9 @@ import { QuoterService, type QuoteResponse } from '../src/quoter-service.js';
 import {
   RelaySubmissionTracker,
   RelayTerminalError,
+  MemoryRelaySubmissionStore,
   type RelayAction,
+  type StagedSubmission,
 } from '../src/relay-submission-tracker.js';
 
 const quote = (validUntil: number): QuoteResponse => ({
@@ -21,7 +23,7 @@ const action: RelayAction = {
   orderId: 'order-1',
   chain: 'stellar',
   amount: '1000',
-};
+} as RelayAction;
 
 function coordinatorResponse(overrides: Record<string, unknown> = {}): Response {
   return new Response(JSON.stringify({
@@ -36,6 +38,14 @@ function coordinatorResponse(overrides: Record<string, unknown> = {}): Response 
   }), { status: 200, headers: { 'content-type': 'application/json' } });
 }
 
+function staged(hash: string, broadcastImpl?: () => Promise<unknown>): StagedSubmission<unknown> {
+  return {
+    txHash: hash,
+    network: 'testnet',
+    broadcast: broadcastImpl ?? vi.fn().mockResolvedValue({ hash }),
+  };
+}
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -48,12 +58,7 @@ describe('QuoterService coordinator quote gate', () => {
     vi.stubGlobal('fetch', fetchStub);
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn().mockResolvedValue({ hash: 'tx-1' });
-    const stager = () => ({
-      txHash: 'tx-1',
-      network: 'testnet',
-      broadcast: executor,
-    });
+    const stager = vi.fn(() => staged('tx-1'));
 
     const first = await service.submitIfCoordinatorQuoteMatches(
       quote(expiresAt), 'coord-quote-1', action, tracker, stager
@@ -65,25 +70,49 @@ describe('QuoterService coordinator quote gate', () => {
     expect(first.status).toBe('succeeded');
     expect(second.duplicate).toBe(true);
     expect(fetchStub).toHaveBeenCalledTimes(1);
-    expect(executor).toHaveBeenCalledTimes(1);
+    expect(stager).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists the staged hash before invoking broadcast', async () => {
+    const expiresAt = Date.now() + 30_000;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(coordinatorResponse({ expiresAt })));
+    const service = new QuoterService();
+    const store = new MemoryRelaySubmissionStore();
+    const tracker = new RelaySubmissionTracker({ sleep: async () => undefined, store });
+    let persistedAtBroadcast: { txHash?: string; status?: string; network?: string } = {};
+    const stager = vi.fn(() => staged('tx-before-broadcast', async () => {
+      const [entry] = store.load();
+      persistedAtBroadcast = {
+        txHash: entry?.txHash,
+        status: entry?.status,
+        network: entry?.network,
+      };
+      return { hash: 'tx-before-broadcast' };
+    }));
+
+    const outcome = await service.submitIfCoordinatorQuoteMatches(
+      quote(expiresAt), 'coord-quote-1', action, tracker, stager
+    );
+
+    expect(outcome.txHash).toBe('tx-before-broadcast');
+    expect(persistedAtBroadcast).toEqual({
+      txHash: 'tx-before-broadcast',
+      status: 'pending',
+      network: 'testnet',
+    });
   });
 
   it('records an amount mismatch and never submits it', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(coordinatorResponse({ amount: '999' })));
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn();
-    const stager = () => ({
-      txHash: 'tx-1',
-      network: 'testnet',
-      broadcast: executor,
-    });
+    const stager = vi.fn();
 
     await expect(service.submitIfCoordinatorQuoteMatches(
       quote(Date.now() + 30_000), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
-    expect(executor).not.toHaveBeenCalled();
+    expect(stager).not.toHaveBeenCalled();
     expect(tracker.getRecord(action)?.lastError).toBe('COORDINATOR_QUOTE_MISMATCH');
     expect(tracker.getRecord(action)?.attempts).toBe(1);
   });
@@ -98,18 +127,13 @@ describe('QuoterService coordinator quote gate', () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(coordinatorResponse({ expiresAt, ...mismatch })));
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn();
-    const stager = () => ({
-      txHash: 'tx-1',
-      network: 'testnet',
-      broadcast: executor,
-    });
+    const stager = vi.fn();
 
     await expect(service.submitIfCoordinatorQuoteMatches(
       quote(expiresAt), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
-    expect(executor).not.toHaveBeenCalled();
+    expect(stager).not.toHaveBeenCalled();
     expect(tracker.getRecord(action)?.lastError).toBe('COORDINATOR_QUOTE_MISMATCH');
   });
 
@@ -120,18 +144,13 @@ describe('QuoterService coordinator quote gate', () => {
     ));
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn();
-    const stager = () => ({
-      txHash: 'tx-1',
-      network: 'testnet',
-      broadcast: executor,
-    });
+    const stager = vi.fn();
 
     await expect(service.submitIfCoordinatorQuoteMatches(
       quote(localExpiry), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
-    expect(executor).not.toHaveBeenCalled();
+    expect(stager).not.toHaveBeenCalled();
     expect(tracker.getRecord(action)?.lastError).toBe('COORDINATOR_QUOTE_MISMATCH');
   });
 
@@ -144,18 +163,13 @@ describe('QuoterService coordinator quote gate', () => {
     ));
     const service = new QuoterService();
     const tracker = new RelaySubmissionTracker({ sleep: async () => undefined });
-    const executor = vi.fn();
-    const stager = () => ({
-      txHash: 'tx-1',
-      network: 'testnet',
-      broadcast: executor,
-    });
+    const stager = vi.fn();
 
     await expect(service.submitIfCoordinatorQuoteMatches(
       quote(Date.now() + 30_000), 'coord-quote-1', action, tracker, stager
     )).rejects.toBeInstanceOf(RelayTerminalError);
 
-    expect(executor).not.toHaveBeenCalled();
+    expect(stager).not.toHaveBeenCalled();
     expect(tracker.getRecord(action)?.lastError).toBe('COORDINATOR_QUOTE_EXPIRED');
     expect(tracker.getRecord(action)?.attempts).toBe(1);
   });

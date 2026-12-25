@@ -728,18 +728,19 @@ export class RelaySubmissionTracker {
     return this.track(key, () => this.broadcastOnce(record, stager));
   }
 
-  private track<R>(key: string, executor: () => Promise<RelayOutcome<R>>): Promise<RelayOutcome<R>> {
-    const running = this.inflight.get(key) as Promise<RelayOutcome<R>> | undefined;
-    if (running) return running;
-
-    const promise = (async () => {
-      return executor();
-    })();
-    void promise.then(
-      () => this.inflight.delete(key),
-      () => this.inflight.delete(key)
-    );
+  /**
+   * Register the in-flight operation for a key so overlapping callers join it
+   * rather than starting a second one.
+   */
+  private track<R>(key: string, run: () => Promise<RelayOutcome<R>>): Promise<RelayOutcome<R>> {
+    const promise = run();
     this.inflight.set(key, promise as Promise<RelayOutcome<unknown>>);
+    const clear = () => {
+      if (this.inflight.get(key) === (promise as Promise<RelayOutcome<unknown>>)) {
+        this.inflight.delete(key);
+      }
+    };
+    promise.then(clear, clear);
     return promise;
   }
 

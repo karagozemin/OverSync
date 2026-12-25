@@ -31,10 +31,11 @@ export default function OrderStaleBanner({
   if (freshnessError) {
     return (
       <div role="alert" className="mt-3 rounded-xl border border-amber-400/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-        <p>{freshnessError}</p>
+        <p>Could not verify order freshness: {freshnessError}</p>
+        <p>The restored order is still displayed; claim and refund actions are disabled until freshness can be verified.</p>
         {onRetry && (
           <button type="button" disabled={isRetrying} onClick={onRetry} className="mt-2 underline">
-            {isRetrying ? 'Retrying...' : 'Retry'}
+            {isRetrying ? 'Retrying...' : 'Retry freshness'}
           </button>
         )}
       </div>

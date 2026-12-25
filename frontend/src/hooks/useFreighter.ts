@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { flushSync } from 'react-dom';
 import rawFreighterApi from '@stellar/freighter-api';
 import {
   expectedStellarPassphrase,
@@ -207,15 +208,17 @@ export function useFreighter(optionsInput?: UseFreighterInput) {
             ? networkInfo
             : null;
 
-      setState(prev => ({
-        ...prev,
-        isConnected: true,
-        address,
-        network: networkName,
-        networkPassphrase: passphrase,
-        isLoading: false,
-        error: null,
-      }));
+      flushSync(() => {
+        setState(prev => ({
+          ...prev,
+          isConnected: true,
+          address,
+          network: networkName,
+          networkPassphrase: passphrase,
+          isLoading: false,
+          error: null,
+        }));
+      });
 
       return address;
     } catch (error) {

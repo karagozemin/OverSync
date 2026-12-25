@@ -325,7 +325,7 @@ export class RecoveryService {
         // original result so the duplicate gate is armed.
         await this.tracker.submit(record.action, () =>
           Promise.resolve({
-            txHash: record.txHash ?? "",
+            txHash: record.txHash ?? extractTxHash(record.result) ?? "",
             network: record.network,
             broadcast: async () => record.result
           })
